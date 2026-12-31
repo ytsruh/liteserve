@@ -14,6 +14,24 @@ Centralise a SQLite file behind a HTTP API, talk to it from anywhere with a bear
 
 Only one: [`modernc.org/sqlite`](https://modernc.org/sqlite) (pure-Go SQLite) and its transitive dependencies.
 
+## Go driver (`database/sql`)
+
+Go applications talk to LiteServe through the standard library — no custom client to learn. Import [`pkg/driver.go`](driver.go) (package `driver`, it registers the `"liteserve"` driver) and use `sql.Open` as usual; ORMs, `sqlx`, migration tools and anything else taking a `*sql.DB` work unchanged.
+
+```go
+import (
+	"database/sql"
+
+	_ "github.com/ytsruh/liteserve/pkg" // package driver; registers "liteserve"
+)
+
+db, err := sql.Open("liteserve", "liteserve://db.example.com:8080?token=change-me")
+// …or with a custom HTTP client (TLS, timeouts):
+// db := sql.OpenDB(driver.NewConnector("https://db.example.com", token, httpClient))
+```
+
+The DSN is a URL — scheme `liteserve`/`http`/`https`, host, optional base path, and a required `?token=…` parameter. Transaction semantics follow LiteServe's no-sessions design (NG3 in [`GOALS.md`](GOALS.md)): a writable transaction buffers `Exec` calls and flushes them as one atomic batch on `Commit` (max 1000 statements); `Query` inside such a transaction errors explicitly (buffered writes are invisible until commit — use a read-only transaction for reads); `Exec` inside a transaction returns a placeholder `0/0` result, since real `RowsAffected`/`LastInsertId` are only known at commit. Outside a transaction, `QueryRow("INSERT … RETURNING id")` works. Results exceeding the server's row/response caps end with `driver.ErrTruncated` from `rows.Err()` rather than silently truncating. Server errors surface as `*driver.Error` (`errors.As`) with `Code`, `SQLiteCode`, `Retryable` and, for batch commits, `StatementIndex`. Admin operations (`/admin/backup`, `/admin/status`) are not part of `database/sql`; use the `liteserve backup` command or plain HTTP. → [`pkg/driver.go`](driver.go) package docs for the full list of limitations.
+
 ## Logging
 
 `serve` writes JSON logs (via `log/slog`, Info and above) to **both** stdout — unchanged, for platform log collectors — and a daily log file:

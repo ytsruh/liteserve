@@ -12,16 +12,16 @@ import (
 	"testing"
 	"time"
 
+	lsclient "github.com/ytsruh/liteserve/internal/client"
 	"github.com/ytsruh/liteserve/internal/store"
-	"github.com/ytsruh/liteserve/pkg"
 )
 
-func setup(t *testing.T) (*httptest.Server, *liteserve.Client) {
+func setup(t *testing.T) (*httptest.Server, *lsclient.Client) {
 	t.Helper()
 	return setupWithTimeout(t, 5*time.Second)
 }
 
-func setupWithTimeout(t *testing.T, queryTimeout time.Duration) (*httptest.Server, *liteserve.Client) {
+func setupWithTimeout(t *testing.T, queryTimeout time.Duration) (*httptest.Server, *lsclient.Client) {
 	t.Helper()
 	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "api.db"), "NORMAL")
 	if err != nil {
@@ -38,7 +38,7 @@ func setupWithTimeout(t *testing.T, queryTimeout time.Duration) (*httptest.Serve
 	}
 	srv := httptest.NewServer(NewHandler(st, nil, cfg, nil))
 	t.Cleanup(srv.Close)
-	return srv, liteserve.New(srv.URL, "test-token")
+	return srv, lsclient.New(srv.URL, "test-token")
 }
 
 func TestClientRoundTrip(t *testing.T) {
@@ -84,14 +84,14 @@ func TestBatchViaClientAndTx(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Atomic batch that fails rolls back.
-	_, err := client.Batch(ctx, []liteserve.Statement{
+	_, err := client.Batch(ctx, []lsclient.Statement{
 		{SQL: "INSERT INTO t(id) VALUES(1)"},
 		{SQL: "INSERT INTO t(id) VALUES(1)"},
 	})
 	if err == nil {
 		t.Fatal("expected batch failure")
 	}
-	le, ok := err.(*liteserve.Error)
+	le, ok := err.(*lsclient.Error)
 	if !ok || le.StatementIndex == nil || *le.StatementIndex != 1 || le.Code != "constraint_violation" {
 		t.Fatalf("error = %+v", err)
 	}
@@ -100,7 +100,7 @@ func TestBatchViaClientAndTx(t *testing.T) {
 		t.Fatalf("count = %v, want 0 after rollback", q.Rows[0][0])
 	}
 	// Transact helper commits buffered writes.
-	if _, err := client.Transact(ctx, func(tx *liteserve.Tx) error {
+	if _, err := client.Transact(ctx, func(tx *lsclient.Tx) error {
 		tx.Exec("INSERT INTO t(id) VALUES(7)")
 		tx.Exec("INSERT INTO t(id) VALUES(8)")
 		return nil
@@ -115,12 +115,12 @@ func TestBatchViaClientAndTx(t *testing.T) {
 
 func TestBatchTooManyStatements(t *testing.T) {
 	_, client := setup(t)
-	stmts := make([]liteserve.Statement, store.MaxBatchStatements+1)
+	stmts := make([]lsclient.Statement, store.MaxBatchStatements+1)
 	for i := range stmts {
-		stmts[i] = liteserve.Statement{SQL: "SELECT 1"}
+		stmts[i] = lsclient.Statement{SQL: "SELECT 1"}
 	}
 	_, err := client.Batch(context.Background(), stmts)
-	le, ok := err.(*liteserve.Error)
+	le, ok := err.(*lsclient.Error)
 	if !ok || le.StatusCode != http.StatusBadRequest || le.Code != "invalid_batch" {
 		t.Fatalf("oversized batch error = %+v, want 400 invalid_batch", err)
 	}
@@ -132,15 +132,15 @@ func TestNamedParamsViaClient(t *testing.T) {
 	if _, err := client.Exec(ctx, "CREATE TABLE np(id INTEGER PRIMARY KEY, name TEXT)"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := client.Exec(ctx, "INSERT INTO np(name) VALUES(:n)", liteserve.Named{Name: "n", Value: "named-client"}); err != nil {
+	if _, err := client.Exec(ctx, "INSERT INTO np(name) VALUES(:n)", lsclient.Named{Name: "n", Value: "named-client"}); err != nil {
 		t.Fatalf("named insert: %v", err)
 	}
-	q, err := client.Query(ctx, "SELECT name FROM np WHERE name = :n", liteserve.Named{Name: "n", Value: "named-client"})
+	q, err := client.Query(ctx, "SELECT name FROM np WHERE name = :n", lsclient.Named{Name: "n", Value: "named-client"})
 	if err != nil || len(q.Rows) != 1 || q.Rows[0][0] != "named-client" {
 		t.Fatalf("named query = %+v, %v", q, err)
 	}
 	// Mixing positional and named params is rejected client-side.
-	if _, err := client.Query(ctx, "SELECT ? + :n", 1, liteserve.Named{Name: "n", Value: 2}); err == nil {
+	if _, err := client.Query(ctx, "SELECT ? + :n", 1, lsclient.Named{Name: "n", Value: 2}); err == nil {
 		t.Fatal("expected mixed-params error")
 	}
 }
@@ -177,7 +177,7 @@ func TestClassify(t *testing.T) {
 func TestEmptySQLIs400(t *testing.T) {
 	_, client := setup(t)
 	_, err := client.Query(context.Background(), "")
-	le, ok := err.(*liteserve.Error)
+	le, ok := err.(*lsclient.Error)
 	if !ok || le.StatusCode != http.StatusBadRequest || le.Code != "invalid_sql" {
 		t.Fatalf("err = %+v, want 400 invalid_sql", err)
 	}
@@ -190,7 +190,7 @@ func TestQueryEndpointRejectsWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := client.Query(ctx, "INSERT INTO w VALUES(1)")
-	le, ok := err.(*liteserve.Error)
+	le, ok := err.(*lsclient.Error)
 	if !ok || le.StatusCode != http.StatusBadRequest || le.Code != "invalid_sql" {
 		t.Fatalf("err = %+v, want 400 invalid_sql", err)
 	}
@@ -204,7 +204,7 @@ func TestQueryTimeoutIs504(t *testing.T) {
 	_, client := setupWithTimeout(t, 100*time.Millisecond)
 	slow := "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n<100000000) SELECT COUNT(*) FROM c"
 	_, err := client.Query(context.Background(), slow)
-	le, ok := err.(*liteserve.Error)
+	le, ok := err.(*lsclient.Error)
 	if !ok || le.StatusCode != http.StatusGatewayTimeout || le.Code != "timeout" || !le.Retryable {
 		t.Fatalf("err = %+v, want 504 timeout retryable", err)
 	}
@@ -236,7 +236,7 @@ func TestClientAdminReadyStatus(t *testing.T) {
 	}
 	if _, err := client.Backup(ctx); err == nil {
 		t.Fatal("expected backup_disabled error with no manager")
-	} else if le, ok := err.(*liteserve.Error); !ok || le.Code != "backup_disabled" {
+	} else if le, ok := err.(*lsclient.Error); !ok || le.Code != "backup_disabled" {
 		t.Fatalf("backup err = %+v, want backup_disabled", err)
 	}
 }
@@ -404,7 +404,7 @@ func TestClientHonorsRetryAfter(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client := liteserve.New(srv.URL, "tok")
+	client := lsclient.New(srv.URL, "tok")
 	start := time.Now()
 	res, err := client.Query(context.Background(), "SELECT 1")
 	if err != nil {
@@ -415,6 +415,71 @@ func TestClientHonorsRetryAfter(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed < 900*time.Millisecond {
 		t.Fatalf("Query retried after %v, want >= ~1s (Retry-After honored)", elapsed)
+	}
+}
+
+func TestQueryReturningWriteViaClient(t *testing.T) {
+	_, client := setup(t)
+	ctx := context.Background()
+	if _, err := client.Exec(ctx, "CREATE TABLE rt(id INTEGER PRIMARY KEY, body TEXT)"); err != nil {
+		t.Fatal(err)
+	}
+	// INSERT … RETURNING through the query path returns rows and writes.
+	q, err := client.Query(ctx, "INSERT INTO rt(body) VALUES(?) RETURNING id, body", "hello")
+	if err != nil {
+		t.Fatalf("insert returning: %v", err)
+	}
+	if len(q.Rows) != 1 || q.Rows[0][0] != int64(1) || q.Rows[0][1] != "hello" {
+		t.Fatalf("returning rows = %+v, want [[1 hello]]", q.Rows)
+	}
+	// UPDATE … RETURNING, and WITH … INSERT … RETURNING.
+	q, err = client.Query(ctx, "UPDATE rt SET body = 'bye' WHERE id = 1 RETURNING body")
+	if err != nil || len(q.Rows) != 1 || q.Rows[0][0] != "bye" {
+		t.Fatalf("update returning = %+v, %v", q.Rows, err)
+	}
+	q, err = client.Query(ctx, "WITH x AS (SELECT 'w' AS b) INSERT INTO rt(body) SELECT b FROM x RETURNING id")
+	if err != nil || len(q.Rows) != 1 || q.Rows[0][0] != int64(2) {
+		t.Fatalf("with-insert returning = %+v, %v", q.Rows, err)
+	}
+	// A RETURNING-shaped literal must not reroute a plain read.
+	q, err = client.Query(ctx, "SELECT 'INSERT INTO rt RETURNING id' AS note")
+	if err != nil || len(q.Rows) != 1 || q.Rows[0][0] != "INSERT INTO rt RETURNING id" {
+		t.Fatalf("literal returning read = %+v, %v", q.Rows, err)
+	}
+	// Plain writes through the query path are still rejected.
+	if _, err := client.Query(ctx, "INSERT INTO rt(body) VALUES('x')"); err == nil {
+		t.Fatal("plain INSERT via Query should be rejected")
+	} else if le, ok := err.(*lsclient.Error); !ok || le.Code != "invalid_sql" {
+		t.Fatalf("plain insert via query err = %+v, want 400 invalid_sql", err)
+	}
+	// Multi-statement returning writes stay rejected (no smuggling).
+	if _, err := client.Query(ctx, "INSERT INTO rt(body) VALUES('y') RETURNING id; DELETE FROM rt"); err == nil {
+		t.Fatal("multi-statement via Query should be rejected")
+	}
+	q, err = client.Query(ctx, "SELECT COUNT(*) FROM rt")
+	if err != nil || q.Rows[0][0] != int64(2) {
+		t.Fatalf("count = %+v, %v, want 2 persisted rows", q.Rows, err)
+	}
+}
+
+func TestQueryColumnTypesViaClient(t *testing.T) {
+	_, client := setup(t)
+	ctx := context.Background()
+	if _, err := client.Exec(ctx, "CREATE TABLE ct(id INTEGER PRIMARY KEY, body TEXT, data BLOB, val REAL)"); err != nil {
+		t.Fatal(err)
+	}
+	q, err := client.Query(ctx, "SELECT id, body, data, val, 1 + 1 FROM ct")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"INTEGER", "TEXT", "BLOB", "REAL", ""}
+	if len(q.ColumnTypes) != len(want) {
+		t.Fatalf("column_types = %v, want %v", q.ColumnTypes, want)
+	}
+	for i := range want {
+		if q.ColumnTypes[i] != want[i] {
+			t.Fatalf("column_types[%d] = %q, want %q (all: %v)", i, q.ColumnTypes[i], want[i], q.ColumnTypes)
+		}
 	}
 }
 

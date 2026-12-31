@@ -28,9 +28,13 @@ with a stated non-goal instead of silently overriding it.
   `Query/Exec/Batch/Snapshot`, `IntegrityCheck`
 - `internal/httpapi` — HTTP API, auth, param conversion, SQLite→HTTP error mapping
 - `internal/backup` — hand-rolled SigV4 S3 client (`s3.go`) + backup/restore manager (`manager.go`)
-- `pkg/` — public Go client, package clause is `liteserve` (import path ends `/pkg`);
-  no test files there — client is covered via `internal/httpapi` tests.
-  Client also has `Ready`/`Status`/`Backup`; `Query` retries retryable errors
+- `internal/client` — internal HTTP client (param normalization, `Query` retries
+  retryable errors, structured `Error`, admin `Ready`/`Status`/`Backup`); not a
+  public API, covered via `internal/httpapi` tests
+- `pkg/driver.go` — the public Go API: `database/sql` driver (package clause
+  `driver`, import path ends `/pkg`) registered as `"liteserve"` on import
+  (blank import or `sql.OpenDB(driver.NewConnector(...))`), built on
+  `internal/client`; user apps never see the custom client
 
 ## Invariants / gotchas
 - Only direct dep is `modernc.org/sqlite`; everything else stdlib. No AWS SDK,
@@ -91,8 +95,11 @@ with a stated non-goal instead of silently overriding it.
   `Tx.Query` errors by design. Statement policy (`internal/store/validate.go`,
   `ValidationError` → `400 invalid_sql`): exactly one statement per request
   element (`CREATE TRIGGER` bodies exempt — internal semicolons allowed);
-  `/v1/query` accepts read verbs only (`SELECT`/`VALUES`/`EXPLAIN`/`WITH…SELECT`/
-  bare read `PRAGMA`); execute/batch reject `BEGIN`/`COMMIT`/`END`/`ROLLBACK`/
+  `/v1/query` accepts read verbs (`SELECT`/`VALUES`/`EXPLAIN`/`WITH…SELECT`/
+  bare read `PRAGMA`) plus writes with a depth-0 `RETURNING` clause
+  (`isReturningWrite`, executed on the write pool; plain writes still 400);
+  query responses carry `column_types` (declared types, `""` for expressions);
+  execute/batch reject `BEGIN`/`COMMIT`/`END`/`ROLLBACK`/
   `SAVEPOINT`/`RELEASE`/`VACUUM`/`ATTACH`/`DETACH` as the first verb. Batch
   validates all statements *before* `BEGIN`, so a rejected statement can never
   commit a prefix. The tokenizer skips strings/quoted identifiers/comments —
@@ -113,7 +120,14 @@ with a stated non-goal instead of silently overriding it.
   (`& 0xff`): BUSY/LOCKED/INTERRUPT/CANTOPEN and context-deadline timeouts
   (`504 timeout`) are `retryable`; `ValidationError` → `400 invalid_sql`
   (checked before SQLite codes, also through `BatchError.Unwrap`). Keep
-  `pkg/client.go` and `internal/httpapi` conversion in sync when changing this.
+  `internal/client/client.go` and `internal/httpapi` conversion in sync when
+  changing this. The `database/sql` driver (`pkg/driver.go`) reuses the internal
+  client: writable txs buffer `Exec` and flush one batch on `Commit` (`Query`
+  errors, `Exec` returns placeholder `0/0` results — real per-statement results
+  are discarded at commit); truncated results surface as `driver.ErrTruncated`
+  after the last row; never return `driver.ErrBadConn` for server errors (it
+  would make `database/sql` retry writes). Driver DSN is a URL with a required
+  `?token=…` — parse errors must never echo the DSN/token.
 - Backups: `VACUUM INTO` a temp file in the DB directory (destination must not
   exist; never copy `.db`/`-wal`/`-shm` files), `integrity_check` the snapshot
   before upload, gzip, raw-DB SHA-256 as `x-amz-meta-sha256`, single-part PUT,
@@ -163,4 +177,6 @@ with a stated non-goal instead of silently overriding it.
   validation (`internal/backup/s3_test.go`), checksum mismatch, failed-restore
   sidecar preservation and status seeding (`internal/backup/manager_test.go`),
   positional-arg rejection and `-h` exit 0 (`internal/app/app_test.go`),
-  secret-free flag help (`TestFlagHelpDoesNotLeakSecrets` in config tests).
+  secret-free flag help (`TestFlagHelpDoesNotLeakSecrets` in config tests),
+  driver tx buffering/DSN/truncation and RETURNING routing
+  (`internal/httpapi/driver_test.go`, `TestQueryReturningWriteViaClient`).

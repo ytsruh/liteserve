@@ -305,6 +305,25 @@ func statementVerbOf(sql string) string {
 	return statementVerb(tokenize(sql))
 }
 
+// isReturningWrite reports whether sql is a single INSERT/UPDATE/DELETE/
+// REPLACE statement (including the WITH … <verb> form) with a RETURNING
+// clause at parenthesis depth 0. It is the one write shape the query path
+// accepts (executed on the write pool, rows returned). The tokenizer skips
+// strings, quoted identifiers and comments, so RETURNING appearing inside
+// a literal cannot trigger it.
+func isReturningWrite(sql string) bool {
+	toks := tokenize(sql)
+	if !dmlWords[strings.ToUpper(statementVerb(toks))] {
+		return false
+	}
+	for _, t := range toks {
+		if t.depth == 0 && t.word == "RETURNING" {
+			return true
+		}
+	}
+	return false
+}
+
 func isInsertVerb(verb string) bool {
 	return verb == "insert" || verb == "replace"
 }

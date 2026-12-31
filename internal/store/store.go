@@ -40,9 +40,10 @@ type ExecResult struct {
 
 // QueryResult is the outcome of a query.
 type QueryResult struct {
-	Columns   []string `json:"columns"`
-	Rows      [][]any  `json:"rows"`
-	Truncated bool     `json:"truncated"`
+	Columns     []string `json:"columns"`
+	ColumnTypes []string `json:"column_types,omitempty"`
+	Rows        [][]any  `json:"rows"`
+	Truncated   bool     `json:"truncated"`
 }
 
 // BatchError annotates a failure with the index of the offending statement.
@@ -226,19 +227,37 @@ func normalizeValue(v any, blobColumn bool) any {
 	}
 }
 
-// Query runs a read statement and returns at most maxRows rows and, when
+// Query runs a statement and returns at most maxRows rows and, when
 // maxBytes > 0, at most maxBytes of JSON-encoded row data. Overflow of
 // either limit sets Truncated instead of erroring.
+//
+// Read statements run on the read pool. A write statement with a RETURNING
+// clause (INSERT/UPDATE/DELETE/REPLACE … RETURNING) is the one write the
+// query path accepts: it runs on the write pool and returns the RETURNING
+// rows. Every other write is rejected, as before.
 func (s *Store) Query(ctx context.Context, query string, args []any, maxRows int, maxBytes int64) (*QueryResult, error) {
-	if err := validateStatement(query, stmtRead); err != nil {
-		return nil, err
-	}
-	rows, err := s.readDB.QueryContext(ctx, query, args...)
+	rows, err := func() (*sql.Rows, error) {
+		if verr := validateStatement(query, stmtRead); verr == nil {
+			return s.readDB.QueryContext(ctx, query, args...)
+		} else if isReturningWrite(query) {
+			if werr := validateStatement(query, stmtWrite); werr != nil {
+				return nil, werr
+			}
+			return s.writeDB.QueryContext(ctx, query, args...)
+		} else {
+			return nil, verr
+		}
+	}()
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
+	return scanQueryRows(rows, maxRows, maxBytes)
+}
 
+// scanQueryRows drains rows into a QueryResult, enforcing the row-count and
+// encoded-size caps (overflow sets Truncated rather than erroring).
+func scanQueryRows(rows *sql.Rows, maxRows int, maxBytes int64) (*QueryResult, error) {
 	cols, err := rows.Columns()
 	if err != nil {
 		return nil, err
@@ -251,7 +270,7 @@ func (s *Store) Query(ctx context.Context, query string, args []any, maxRows int
 			}
 		}
 	}
-	result := &QueryResult{Columns: cols, Rows: [][]any{}}
+	result := &QueryResult{Columns: cols, ColumnTypes: colTypes, Rows: [][]any{}}
 	var encodedBytes int64
 	for rows.Next() {
 		if len(result.Rows) >= maxRows {

@@ -464,9 +464,10 @@ func (s *server) handleReady(w http.ResponseWriter, r *http.Request) {
 }
 
 type queryResponse struct {
-	Columns   []string `json:"columns"`
-	Rows      [][]any  `json:"rows"`
-	Truncated bool     `json:"truncated"`
+	Columns     []string `json:"columns"`
+	ColumnTypes []string `json:"column_types,omitempty"`
+	Rows        [][]any  `json:"rows"`
+	Truncated   bool     `json:"truncated"`
 }
 
 func (s *server) handleQuery(w http.ResponseWriter, r *http.Request) {
@@ -486,7 +487,7 @@ func (s *server) handleQuery(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, queryResponse{Columns: res.Columns, Rows: res.Rows, Truncated: res.Truncated})
+	writeJSON(w, http.StatusOK, queryResponse{Columns: res.Columns, ColumnTypes: res.ColumnTypes, Rows: res.Rows, Truncated: res.Truncated})
 }
 
 func (s *server) handleExecute(w http.ResponseWriter, r *http.Request) {

@@ -34,6 +34,14 @@ tools without consensus, clustering, or replication complexity.
 Status: **v1 achieved** (G1–G5). Everything below is candidate future work,
 not committed scope.
 
+## Achieved
+
+- **2026-12-31 — R1 `database/sql` driver** (`sql.Open("liteserve", …)`):
+  shipped as `pkg/driver.go` (package `driver` at the `pkg` root), built on
+  the demoted `internal/client`. Buffered-transaction model per NG3, plus a
+  small server extension: writes with `RETURNING` return rows on the query
+  path, and query responses carry `column_types`.
+
 ## Non-goals (explicit — revisit only via the trigger)
 
 - **NG1 — No HA/replication/Raft.** One process, one machine; backups are the
@@ -60,10 +68,6 @@ not committed scope.
 Each item: why, and what "done" looks like. Promote by moving under
 "Current priorities" with a date; don't silently start it.
 
-- **R1 — `database/sql` driver** (`sql.Open("liteserve", ...)` in `pkg`).
-  Buffer `Exec` in a transaction, flush as one batch on commit, error
-  explicitly on `Query` inside such a transaction. Proving the protocol with
-  the simple client comes first (done, v1).
 - **R2 — Native TLS listener** (bring-your-own certs, optionally ACME).
 - **R3 — Scoped/named tokens**, including read-only tokens. Auth middleware
   is the single seam; the hard part is the trust model, not the code.

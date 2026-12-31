@@ -1,9 +1,8 @@
-// Package liteserve is a minimal Go client for a LiteServe server.
-//
-// It speaks the same HTTP/JSON protocol as any other client: single
-// statements plus atomic batches. A database/sql driver built on this
-// package is planned as a later phase.
-package liteserve
+// Package client is the internal HTTP client for a LiteServe server: the
+// implementation behind the public database/sql driver (pkg/driver.go) and
+// the test suites. It is not a public API — application code should use
+// database/sql with the liteserve driver.
+package client
 
 import (
 	"bytes"
@@ -87,10 +86,13 @@ func parseRetryAfter(v string) time.Duration {
 
 // QueryResult mirrors the server's /v1/query response. Blob values are
 // decoded to []byte; JSON numbers become int64 when integral, else float64.
+// ColumnTypes holds each column's declared type name ("" when the server
+// did not report one, e.g. for expression columns).
 type QueryResult struct {
-	Columns   []string
-	Rows      [][]any
-	Truncated bool
+	Columns     []string
+	ColumnTypes []string
+	Rows        [][]any
+	Truncated   bool
 }
 
 // ExecResult mirrors one executed statement's outcome.
@@ -274,9 +276,12 @@ func (c *Client) doMethod(ctx context.Context, method, path string, reqBody any,
 	return dec.Decode(out)
 }
 
-// Query runs a single read statement with positional parameters. Reads are
-// idempotent, so a retryable server error (locked/timeout/rate-limited)
-// is retried up to 3 attempts with exponential backoff.
+// Query runs a single statement and returns its rows: a read statement, or
+// a write statement with a RETURNING clause (executed on the server's write
+// pool). Reads are idempotent, so a retryable server error
+// (locked/timeout/rate-limited) is retried up to 3 attempts with
+// exponential backoff. NOTE: a retryable error after a RETURNING write may
+// mean the write already committed server-side — the retry re-executes it.
 func (c *Client) Query(ctx context.Context, sqlText string, params ...any) (*QueryResult, error) {
 	st, err := Statement{SQL: sqlText, Params: params}.toJSON()
 	if err != nil {
@@ -284,14 +289,15 @@ func (c *Client) Query(ctx context.Context, sqlText string, params ...any) (*Que
 	}
 	run := func() (*QueryResult, error) {
 		var raw struct {
-			Columns   []string `json:"columns"`
-			Rows      [][]any  `json:"rows"`
-			Truncated bool     `json:"truncated"`
+			Columns     []string `json:"columns"`
+			ColumnTypes []string `json:"column_types"`
+			Rows        [][]any  `json:"rows"`
+			Truncated   bool     `json:"truncated"`
 		}
 		if err := c.do(ctx, "/v1/query", st, &raw); err != nil {
 			return nil, err
 		}
-		res := &QueryResult{Columns: raw.Columns, Truncated: raw.Truncated}
+		res := &QueryResult{Columns: raw.Columns, ColumnTypes: raw.ColumnTypes, Truncated: raw.Truncated}
 		res.Rows = make([][]any, len(raw.Rows))
 		for i, row := range raw.Rows {
 			res.Rows[i] = make([]any, len(row))
