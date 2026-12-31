@@ -32,6 +32,10 @@ db, err := sql.Open("liteserve", "liteserve://db.example.com:8080?token=change-m
 
 The DSN is a URL — scheme `liteserve`/`http`/`https`, host, optional base path, and a required `?token=…` parameter. Transaction semantics follow LiteServe's no-sessions design (NG3 in [`GOALS.md`](GOALS.md)): a writable transaction buffers `Exec` calls and flushes them as one atomic batch on `Commit` (max 1000 statements); `Query` inside such a transaction errors explicitly (buffered writes are invisible until commit — use a read-only transaction for reads); `Exec` inside a transaction returns a placeholder `0/0` result, since real `RowsAffected`/`LastInsertId` are only known at commit. Outside a transaction, `QueryRow("INSERT … RETURNING id")` works. Results exceeding the server's row/response caps end with `driver.ErrTruncated` from `rows.Err()` rather than silently truncating. Server errors surface as `*driver.Error` (`errors.As`) with `Code`, `SQLiteCode`, `Retryable` and, for batch commits, `StatementIndex`. Admin operations (`/admin/backup`, `/admin/status`) are not part of `database/sql`; use the `liteserve backup` command or plain HTTP. → [`pkg/driver.go`](driver.go) package docs for the full list of limitations.
 
+## Examples
+
+Runnable Go programs live in [`examples/`](examples/README.md): a basic driver client (`examples/01-basic`) and a small tasks HTTP server with a random workload mode (`examples/02-notes-api`). They double as fixtures for the subprocess end-to-end suite in [`e2e/`](e2e/e2e_test.go), which runs under `go test ./...`.
+
 ## Logging
 
 `serve` writes JSON logs (via `log/slog`, Info and above) to **both** stdout — unchanged, for platform log collectors — and a daily log file:

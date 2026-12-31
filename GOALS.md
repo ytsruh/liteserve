@@ -36,6 +36,7 @@ not committed scope.
 
 ## Achieved
 
+- **2026-12-31 — Example programs + subprocess E2E smoke suite**: `examples/01-basic` (driver CRUD) and `examples/02-notes-api` (tasks HTTP server + seeded workload) run against the real built binary in the root-level `e2e/` suite (untagged, part of `go test ./...`): boot via flags/env with backups disabled, unauthenticated-query 401, clean SIGTERM exits, and persistence across a full restart. A bounded concurrent volume phase (example 02 workload + direct-driver hammer, ~3s, exact survivor verification) runs on every pass; under `go test -race` the subprocess binaries are race-built and scanned for DATA RACE warnings, and `LITESERVE_E2E_KEEP=1` preserves DB/log artifacts for debugging. Backup→restore through real binaries is the next E2E phase, not yet covered.
 - **2026-12-31 — R1 `database/sql` driver** (`sql.Open("liteserve", …)`):
   shipped as `pkg/driver.go` (package `driver` at the `pkg` root), built on
   the demoted `internal/client`. Buffered-transaction model per NG3, plus a
