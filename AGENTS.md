@@ -39,14 +39,19 @@ with a stated non-goal instead of silently overriding it.
   in front. Single bearer token (`LITESERVE_TOKEN`, constant-time compare) covers
   SQL + admin; `/healthz`/`/readyz` are unauthenticated. Never log the token,
   S3 secret, or SQL params (JSON `slog` to stdout; access-log fields are fixed).
-- Config quirks: addr precedence explicit > `$PORT` > `:8080`; undocumented
-  fallbacks `DATABASE_PATH` and `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`;
+- Config quirks: `Load` auto-loads `./.env` (cwd only, `envfile.go`) filling
+  only unset keys — real env wins, malformed line is a config error, never
+  log values. Addr precedence explicit > `$PORT` > `:8080`; undocumented
+  fallbacks `DATABASE_PATH` and `STORAGE_ACCESS_KEY`/`STORAGE_SECRET_ACCESS_KEY`;
   token required for `serve` only (backup/restore don't need it, but do need
-  S3 bucket + credentials); `synchronous` must be NORMAL/FULL/EXTRA — OFF is
+  S3 bucket + credentials); `serve` itself tolerates missing/partial S3 —
+  warns "s3 backups not available" and runs with backups disabled, while
+  backup/restore stay strict (`Validate` takes `requireS3`);
+  `synchronous` must be NORMAL/FULL/EXTRA — OFF is
   refused in both `config.Validate` and `store.Open`, and runtime setter
   `PRAGMA`s for it (plus `journal_mode`, `foreign_keys`, `query_only`,
   `locking_mode`, `writable_schema`) are rejected by statement validation.
-  Credential flags (`--token`, `--s3-access-key-id`, `--s3-secret-access-key`, `--s3-session-token`)
+  Credential flags (`--token`, `--s3-access-key`, `--s3-secret-access-key`)
   register with empty defaults and restore the env value afterwards, so
   `-h` never prints live secrets — don't "simplify" back to seeded defaults.
   Flags are still visible in the process list; prefer env vars for secrets.
@@ -123,7 +128,7 @@ with a stated non-goal instead of silently overriding it.
 ## Tests
 - No external services: `t.TempDir()` DBs, `httptest` servers, fake S3
   (`internal/backup/manager_test.go`, `internal/app/app_test.go`).
-- Config/app tests must clear ambient env (`LITESERVE_*`, `AWS_*`, `PORT`,
+- Config/app tests must clear ambient env (`LITESERVE_*`, `STORAGE_*`, `PORT`,
   `DATABASE_PATH`) with `t.Setenv(k, "")` — see `clearEnv` in
   `internal/config/config_test.go`; `Load` reads the real environment.
 - `TestBackupOnShutdown` sends SIGTERM to its own process.

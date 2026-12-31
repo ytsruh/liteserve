@@ -107,9 +107,8 @@ func newS3Client(cfg *config.Config) (*backup.Client, error) {
 		Bucket:          cfg.S3Bucket,
 		Region:          cfg.S3Region,
 		Endpoint:        cfg.S3Endpoint,
-		AccessKeyID:     cfg.S3AccessKeyID,
+		AccessKey:       cfg.S3AccessKey,
 		SecretAccessKey: cfg.S3SecretAccessKey,
-		SessionToken:    cfg.S3SessionToken,
 		ForcePathStyle:  cfg.S3ForcePathStyle,
 	})
 }
@@ -125,7 +124,7 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	if code, ok := parseCmdFlags(fs, args, stderr); !ok {
 		return code
 	}
-	if err := cfg.Validate(true); err != nil {
+	if err := cfg.Validate(true, false); err != nil {
 		fmt.Fprintln(stderr, "config:", err)
 		return 2
 	}
@@ -157,12 +156,15 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	defer st.Close()
 
 	s3Client, err := newS3Client(cfg)
-	if err != nil {
-		log.Error("s3 client", "error", err)
-		return 1
-	}
 	var mgr *backup.Manager
-	if s3Client != nil {
+	switch {
+	case err != nil:
+		// Partial or invalid S3 configuration must not take the server
+		// down: serve without backups (/admin/status reports disabled).
+		log.Warn("s3 backups not available; continuing without backups", "error", err)
+	case s3Client == nil:
+		log.Info("s3 backups not available (no bucket configured); continuing without backups")
+	default:
 		mgr = backup.NewManager(st, s3Client, cfg.S3Prefix, cfg.DataPath)
 	}
 
@@ -287,7 +289,7 @@ func runBackup(args []string, stdout, stderr io.Writer) int {
 	if code, ok := parseCmdFlags(fs, args, stderr); !ok {
 		return code
 	}
-	if err := cfg.Validate(false); err != nil {
+	if err := cfg.Validate(false, true); err != nil {
 		fmt.Fprintln(stderr, "config:", err)
 		return 2
 	}
@@ -346,7 +348,7 @@ func runRestore(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "restore: --latest and --object are mutually exclusive")
 		return 2
 	}
-	if err := cfg.Validate(false); err != nil {
+	if err := cfg.Validate(false, true); err != nil {
 		fmt.Fprintln(stderr, "config:", err)
 		return 2
 	}

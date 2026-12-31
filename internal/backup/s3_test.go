@@ -28,7 +28,7 @@ import (
 func TestSignMatchesAWSTestVector(t *testing.T) {
 	c, err := NewClient(ClientConfig{
 		Bucket: "examplebucket", Region: "us-east-1",
-		AccessKeyID:     "AKIAIOSFODNN7EXAMPLE",
+		AccessKey:       "AKIAIOSFODNN7EXAMPLE",
 		SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
 	})
 	if err != nil {
@@ -49,7 +49,7 @@ func TestSignMatchesAWSTestVector(t *testing.T) {
 func TestNewClientRejectsBadEndpoint(t *testing.T) {
 	for _, endpoint := range []string{"http://", "://nohost", "ftp://example.com", "http://exa mple.com"} {
 		_, err := NewClient(ClientConfig{
-			Bucket: "b", AccessKeyID: "a", SecretAccessKey: "s", Endpoint: endpoint,
+			Bucket: "b", AccessKey: "a", SecretAccessKey: "s", Endpoint: endpoint,
 		})
 		if err == nil {
 			t.Fatalf("endpoint %q: expected error", endpoint)
@@ -57,47 +57,10 @@ func TestNewClientRejectsBadEndpoint(t *testing.T) {
 	}
 	for _, endpoint := range []string{"", "example.com", "https://example.com", "http://minio:9000/path"} {
 		if _, err := NewClient(ClientConfig{
-			Bucket: "b", AccessKeyID: "a", SecretAccessKey: "s", Endpoint: endpoint,
+			Bucket: "b", AccessKey: "a", SecretAccessKey: "s", Endpoint: endpoint,
 		}); err != nil {
 			t.Fatalf("endpoint %q: unexpected error %v", endpoint, err)
 		}
-	}
-}
-
-func TestSessionTokenIsSentAndSigned(t *testing.T) {
-	var mu sync.Mutex
-	var token, auth string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		token = r.Header.Get("X-Amz-Security-Token")
-		auth = r.Header.Get("Authorization")
-		mu.Unlock()
-		io.WriteString(w, "data")
-	}))
-	defer srv.Close()
-
-	c, err := NewClient(ClientConfig{
-		Bucket: "bkt", Region: "us-east-1", Endpoint: srv.URL,
-		AccessKeyID: "AKID", SecretAccessKey: "secret", SessionToken: "session-token-123",
-		ForcePathStyle: true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	obj, err := c.GetObject(context.Background(), "k")
-	if err != nil {
-		t.Fatalf("GetObject: %v", err)
-	}
-	io.Copy(io.Discard, obj.Body)
-	obj.Body.Close()
-
-	mu.Lock()
-	defer mu.Unlock()
-	if token != "session-token-123" {
-		t.Fatalf("X-Amz-Security-Token = %q, want session-token-123", token)
-	}
-	if !strings.Contains(auth, "x-amz-security-token") {
-		t.Fatalf("Authorization %q does not include x-amz-security-token in SignedHeaders", auth)
 	}
 }
 
@@ -123,7 +86,7 @@ func TestPutObjectRetriesTransientFailures(t *testing.T) {
 
 	c, err := NewClient(ClientConfig{
 		Bucket: "bkt", Region: "us-east-1", Endpoint: srv.URL,
-		AccessKeyID: "AKID", SecretAccessKey: "secret", ForcePathStyle: true,
+		AccessKey: "AKID", SecretAccessKey: "secret", ForcePathStyle: true,
 	})
 	if err != nil {
 		t.Fatal(err)

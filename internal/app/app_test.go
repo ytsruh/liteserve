@@ -19,8 +19,8 @@ func clearS3Env(t *testing.T) {
 	t.Helper()
 	for _, k := range []string{
 		"LITESERVE_TOKEN", "LITESERVE_S3_BUCKET", "LITESERVE_S3_ENDPOINT",
-		"LITESERVE_S3_ACCESS_KEY_ID", "LITESERVE_S3_SECRET_ACCESS_KEY", "LITESERVE_S3_SESSION_TOKEN",
-		"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "PORT",
+		"LITESERVE_S3_ACCESS_KEY", "LITESERVE_S3_SECRET_ACCESS_KEY",
+		"STORAGE_ACCESS_KEY", "STORAGE_SECRET_ACCESS_KEY", "PORT",
 	} {
 		t.Setenv(k, "")
 	}
@@ -98,7 +98,7 @@ func TestBackupRestoreRequireS3(t *testing.T) {
 func TestBackupRefusesMissingDatabase(t *testing.T) {
 	clearS3Env(t)
 	t.Setenv("LITESERVE_S3_BUCKET", "bkt")
-	t.Setenv("LITESERVE_S3_ACCESS_KEY_ID", "AKID")
+	t.Setenv("LITESERVE_S3_ACCESS_KEY", "AKID")
 	t.Setenv("LITESERVE_S3_SECRET_ACCESS_KEY", "shh")
 	path := filepath.Join(t.TempDir(), "missing.db")
 	var out, errb bytes.Buffer
@@ -178,7 +178,7 @@ func TestBackupOnShutdown(t *testing.T) {
 		"--backup-interval", "0",
 		"--s3-bucket", "testbucket",
 		"--s3-endpoint", fakeS3.URL,
-		"--s3-access-key-id", "AKID",
+		"--s3-access-key", "AKID",
 		"--s3-secret-access-key", "secret",
 		"--s3-force-path-style",
 	}
@@ -217,5 +217,64 @@ func TestBackupOnShutdown(t *testing.T) {
 	}
 	if n := rec.count(); n != 1 {
 		t.Fatalf("fake S3 PUTs = %d, want exactly 1 (backup on shutdown)", n)
+	}
+}
+
+// TestServeStartsWithoutS3Credentials: a bucket configured without
+// credentials must not stop the server — it starts, logs that backups are
+// unavailable, and reports backups disabled.
+func TestServeStartsWithoutS3Credentials(t *testing.T) {
+	clearS3Env(t)
+	addr := freeAddr(t)
+	args := []string{
+		"serve",
+		"--addr", addr,
+		"--data-path", filepath.Join(t.TempDir(), "nocreds.db"),
+		"--token", "test-token",
+		"--s3-bucket", "testbucket",
+	}
+	var out, errb bytes.Buffer
+	done := make(chan int, 1)
+	go func() { done <- Run(args, &out, &errb) }()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		resp, err := http.Get("http://" + addr + "/healthz")
+		if err == nil {
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("server did not become healthy without S3 credentials")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	req, _ := http.NewRequest(http.MethodPost, "http://"+addr+"/admin/backup", nil)
+	req.Header.Set("Authorization", "Bearer test-token")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("POST /admin/backup = %d, want 503 (backups disabled)", resp.StatusCode)
+	}
+
+	if err := syscall.Kill(syscall.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("serve exit = %d, want 0 (stderr %q)", code, errb.String())
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("serve did not exit after SIGTERM")
+	}
+	if !bytes.Contains(out.Bytes(), []byte("s3 backups not available")) {
+		t.Fatalf("startup log should say backups are not available, got:\n%s", out.String())
 	}
 }

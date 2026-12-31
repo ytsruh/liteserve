@@ -28,9 +28,8 @@ type Config struct {
 	S3Prefix          string
 	S3Endpoint        string
 	S3Region          string
-	S3AccessKeyID     string
+	S3AccessKey       string
 	S3SecretAccessKey string
-	S3SessionToken    string
 	S3ForcePathStyle  bool
 }
 
@@ -79,8 +78,13 @@ func envFloat(name string, def float64) (float64, error) {
 	return f, nil
 }
 
-// Load builds a Config from environment variables.
+// Load builds a Config from environment variables. A ./.env file (if
+// present) is loaded first, filling only variables not already set in
+// the real environment.
 func Load() (*Config, error) {
+	if err := loadDotEnv(".env"); err != nil {
+		return nil, err
+	}
 	c := &Config{
 		Addr:        envOr("LITESERVE_ADDR"),
 		DataPath:    "liteserve.db",
@@ -124,9 +128,8 @@ func Load() (*Config, error) {
 	if v := envOr("LITESERVE_S3_REGION"); v != "" {
 		c.S3Region = v
 	}
-	c.S3AccessKeyID = envOr("LITESERVE_S3_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID")
-	c.S3SecretAccessKey = envOr("LITESERVE_S3_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY")
-	c.S3SessionToken = envOr("LITESERVE_S3_SESSION_TOKEN", "AWS_SESSION_TOKEN")
+	c.S3AccessKey = envOr("LITESERVE_S3_ACCESS_KEY", "STORAGE_ACCESS_KEY")
+	c.S3SecretAccessKey = envOr("LITESERVE_S3_SECRET_ACCESS_KEY", "STORAGE_SECRET_ACCESS_KEY")
 	if v := os.Getenv("LITESERVE_S3_FORCE_PATH_STYLE"); v != "" {
 		b, perr := strconv.ParseBool(v)
 		if perr != nil {
@@ -160,15 +163,12 @@ func (c *Config) RegisterFlags(fs *flag.FlagSet) {
 	fs.StringVar(&c.S3Prefix, "s3-prefix", c.S3Prefix, "S3 key prefix for backups")
 	fs.StringVar(&c.S3Endpoint, "s3-endpoint", c.S3Endpoint, "custom S3 endpoint URL (e.g. MinIO)")
 	fs.StringVar(&c.S3Region, "s3-region", c.S3Region, "S3 region for SigV4 signing")
-	accessKeyID := c.S3AccessKeyID
-	fs.StringVar(&c.S3AccessKeyID, "s3-access-key-id", "", "S3 access key ID (prefer env)")
-	c.S3AccessKeyID = accessKeyID
+	accessKey := c.S3AccessKey
+	fs.StringVar(&c.S3AccessKey, "s3-access-key", "", "S3 access key (prefer env)")
+	c.S3AccessKey = accessKey
 	secretAccessKey := c.S3SecretAccessKey
 	fs.StringVar(&c.S3SecretAccessKey, "s3-secret-access-key", "", "S3 secret access key (prefer env)")
 	c.S3SecretAccessKey = secretAccessKey
-	sessionToken := c.S3SessionToken
-	fs.StringVar(&c.S3SessionToken, "s3-session-token", "", "S3 session token for temporary credentials (prefer env)")
-	c.S3SessionToken = sessionToken
 	fs.BoolVar(&c.S3ForcePathStyle, "s3-force-path-style", c.S3ForcePathStyle, "use path-style S3 URLs (bucket in path)")
 }
 
@@ -192,7 +192,10 @@ func (c *Config) S3Configured() bool {
 }
 
 // Validate checks the config. If requireToken is true a token must be set.
-func (c *Config) Validate(requireToken bool) error {
+// If requireS3 is true, a partially configured S3 (bucket without
+// credentials) is an error; serve passes false and instead runs without
+// backups when S3 is missing or incomplete.
+func (c *Config) Validate(requireToken, requireS3 bool) error {
 	c.Synchronous = strings.ToUpper(strings.TrimSpace(c.Synchronous))
 	switch c.Synchronous {
 	case "NORMAL", "FULL", "EXTRA":
@@ -229,12 +232,12 @@ func (c *Config) Validate(requireToken bool) error {
 	if c.S3Prefix == "" {
 		c.S3Prefix = "backups"
 	}
-	if c.S3Configured() {
+	if requireS3 && c.S3Configured() {
 		if c.S3Bucket == "" {
 			return errors.New("s3 bucket is required when S3 is configured")
 		}
-		if c.S3AccessKeyID == "" || c.S3SecretAccessKey == "" {
-			return errors.New("S3 access key and secret are required (LITESERVE_S3_ACCESS_KEY_ID / LITESERVE_S3_SECRET_ACCESS_KEY)")
+		if c.S3AccessKey == "" || c.S3SecretAccessKey == "" {
+			return errors.New("S3 access key and secret are required (LITESERVE_S3_ACCESS_KEY / LITESERVE_S3_SECRET_ACCESS_KEY)")
 		}
 	}
 	return nil

@@ -103,7 +103,7 @@ func TestBackupAndRestoreRoundTrip(t *testing.T) {
 
 	client, err := NewClient(ClientConfig{
 		Bucket: "testbucket", Region: "eu-west-1", Endpoint: s3srv.URL,
-		AccessKeyID: "AKIDEXAMPLE", SecretAccessKey: "secretsecret", ForcePathStyle: true,
+		AccessKey: "AKIDEXAMPLE", SecretAccessKey: "secretsecret", ForcePathStyle: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -175,7 +175,7 @@ func setupFakeBackup(t *testing.T) (*fakeS3, *Client, string) {
 	t.Cleanup(s3srv.Close)
 	client, err := NewClient(ClientConfig{
 		Bucket: "testbucket", Region: "eu-west-1", Endpoint: s3srv.URL,
-		AccessKeyID: "AKIDEXAMPLE", SecretAccessKey: "secretsecret", ForcePathStyle: true,
+		AccessKey: "AKIDEXAMPLE", SecretAccessKey: "secretsecret", ForcePathStyle: true,
 	})
 	if err != nil {
 		t.Fatal(err)
