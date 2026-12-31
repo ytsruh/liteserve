@@ -2,9 +2,13 @@ package httpapi
 
 import (
 	"context"
+	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -259,6 +263,158 @@ func TestResponseHardeningAndRequestIDCap(t *testing.T) {
 	}
 	if id := resp.Header.Get("X-Request-ID"); len(id) > 128 || id == longID {
 		t.Fatalf("oversized client request id not replaced: %q", id)
+	}
+}
+
+type testErrorEnvelope struct {
+	Error struct {
+		Code           string `json:"code"`
+		Retryable      bool   `json:"retryable"`
+		StatementIndex *int   `json:"statement_index"`
+	} `json:"error"`
+}
+
+func decodeEnvelope(t *testing.T, resp *http.Response) testErrorEnvelope {
+	t.Helper()
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Fatalf("Content-Type = %q, want JSON envelope (body %s)", ct, body)
+	}
+	var env testErrorEnvelope
+	if err := json.Unmarshal(body, &env); err != nil {
+		t.Fatalf("body %q is not a JSON error envelope: %v", body, err)
+	}
+	return env
+}
+
+func TestNotFoundAndMethodNotAllowedEnvelope(t *testing.T) {
+	srv, _ := setup(t)
+
+	resp, err := http.Get(srv.URL + "/no-such-path")
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := decodeEnvelope(t, resp)
+	if resp.StatusCode != http.StatusNotFound || env.Error.Code != "not_found" {
+		t.Fatalf("unknown path = %d %q, want 404 not_found", resp.StatusCode, env.Error.Code)
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/v1/query", nil)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env = decodeEnvelope(t, resp)
+	if resp.StatusCode != http.StatusMethodNotAllowed || env.Error.Code != "method_not_allowed" {
+		t.Fatalf("wrong method = %d %q, want 405 method_not_allowed", resp.StatusCode, env.Error.Code)
+	}
+	if allow := resp.Header.Get("Allow"); !strings.Contains(allow, "POST") {
+		t.Fatalf("Allow = %q, want POST", allow)
+	}
+
+	// HEAD still works on GET routes (mux semantics preserved).
+	resp, err = http.Head(srv.URL + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("HEAD /healthz = %d, want 200", resp.StatusCode)
+	}
+}
+
+func TestBatchInvalidParamsHasStatementIndex(t *testing.T) {
+	srv, _ := setup(t)
+	body := `{"statements":[{"sql":"INSERT INTO t VALUES(1)"},{"sql":"INSERT INTO t VALUES(?)","params":[{"$blob":123}]}]}`
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/batch", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer test-token")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := decodeEnvelope(t, resp)
+	if resp.StatusCode != http.StatusBadRequest || env.Error.Code != "invalid_params" {
+		t.Fatalf("status/code = %d %q, want 400 invalid_params", resp.StatusCode, env.Error.Code)
+	}
+	if env.Error.StatementIndex == nil || *env.Error.StatementIndex != 1 {
+		t.Fatalf("statement_index = %v, want 1", env.Error.StatementIndex)
+	}
+}
+
+func TestRateLimitedEnvelopeIsRetryable(t *testing.T) {
+	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "rl.db"), "NORMAL")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	cfg := Config{
+		Token: "test-token", MaxBodyBytes: 1 << 20, MaxResponseBytes: 1 << 20,
+		QueryTimeout: 5 * time.Second, MaxRows: 100, RateLimitPerSec: 1,
+	}
+	srv := httptest.NewServer(NewHandler(st, nil, cfg, nil))
+	t.Cleanup(srv.Close)
+
+	do := func() *http.Response {
+		req, _ := http.NewRequest(http.MethodGet, srv.URL+"/admin/status", nil)
+		req.Header.Set("Authorization", "Bearer test-token")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+	resp := do() // consumes the single burst token
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("first request = %d, want 200", resp.StatusCode)
+	}
+	resp = do()
+	env := decodeEnvelope(t, resp)
+	if resp.StatusCode != http.StatusTooManyRequests || env.Error.Code != "rate_limited" {
+		t.Fatalf("second request = %d %q, want 429 rate_limited", resp.StatusCode, env.Error.Code)
+	}
+	if !env.Error.Retryable {
+		t.Fatal("rate_limited envelope must set retryable:true")
+	}
+	if resp.Header.Get("Retry-After") == "" {
+		t.Fatal("rate_limited response must carry Retry-After")
+	}
+}
+
+func TestClientHonorsRetryAfter(t *testing.T) {
+	var mu sync.Mutex
+	attempts := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		attempts++
+		n := attempts
+		mu.Unlock()
+		if n == 1 {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			io.WriteString(w, `{"error":{"code":"rate_limited","message":"slow down","retryable":true}}`)
+			return
+		}
+		io.WriteString(w, `{"columns":["x"],"rows":[[1]],"truncated":false}`)
+	}))
+	defer srv.Close()
+
+	client := liteserve.New(srv.URL, "tok")
+	start := time.Now()
+	res, err := client.Query(context.Background(), "SELECT 1")
+	if err != nil {
+		t.Fatalf("Query after Retry-After retry: %v", err)
+	}
+	if res.Rows[0][0] != int64(1) {
+		t.Fatalf("rows = %v, want [[1]]", res.Rows)
+	}
+	if elapsed := time.Since(start); elapsed < 900*time.Millisecond {
+		t.Fatalf("Query retried after %v, want >= ~1s (Retry-After honored)", elapsed)
 	}
 }
 

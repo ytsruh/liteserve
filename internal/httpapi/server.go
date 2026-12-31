@@ -60,7 +60,47 @@ func NewHandler(st *store.Store, mgr *backup.Manager, cfg Config, log *slog.Logg
 	mux.HandleFunc("POST /v1/batch", s.auth(s.handleBatch))
 	mux.HandleFunc("POST /admin/backup", s.auth(s.handleBackup))
 	mux.HandleFunc("GET /admin/status", s.auth(s.handleStatus))
-	return s.requestID(s.accessLog(mux))
+	return s.requestID(s.accessLog(s.routeGuard(mux)))
+}
+
+// routeMethods lists the method(s) each route accepts, for JSON-envelope
+// 404/405 responses (the mux's own defaults are plain text).
+var routeMethods = map[string][]string{
+	"/healthz":      {"GET"},
+	"/readyz":       {"GET"},
+	"/v1/query":     {"POST"},
+	"/v1/execute":   {"POST"},
+	"/v1/batch":     {"POST"},
+	"/admin/backup": {"POST"},
+	"/admin/status": {"GET"},
+}
+
+// routeGuard short-circuits unknown paths and wrong methods with the same
+// JSON error envelope as every other failure, instead of the mux's
+// plain-text 404/405 defaults.
+func (s *server) routeGuard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		methods, known := routeMethods[r.URL.Path]
+		if !known {
+			writeError(w, r, http.StatusNotFound, "not_found", "not found", nil)
+			return
+		}
+		for _, m := range methods {
+			// The mux serves HEAD on GET patterns; pass those through.
+			if r.Method == m || (m == http.MethodGet && r.Method == http.MethodHead) {
+				next.ServeHTTP(w, r)
+				return
+			}
+		}
+		allow := append([]string{}, methods...)
+		for _, m := range methods {
+			if m == http.MethodGet {
+				allow = append(allow, http.MethodHead)
+			}
+		}
+		w.Header().Set("Allow", strings.Join(allow, ", "))
+		writeError(w, r, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed", nil)
+	})
 }
 
 // -- middleware -------------------------------------------------------------
@@ -246,17 +286,19 @@ func classify(err error) (status int, code string, retryable bool) {
 func writeError(w http.ResponseWriter, r *http.Request, status int, code, message string, err error) {
 	body := errorBody{Code: code, Message: message}
 	if err != nil {
-		body.Message = err.Error()
+		var be *store.BatchError
+		if errors.As(err, &be) {
+			body.Message = be.Err.Error()
+			idx := be.Index
+			body.StatementIndex = &idx
+		} else {
+			body.Message = err.Error()
+		}
 		if sc := store.ErrorCode(err); sc != 0 {
 			body.SQLiteCode = sc
 		}
-		var be *store.BatchError
-		if errors.As(err, &be) {
-			idx := be.Index
-			body.StatementIndex = &idx
-		}
 	}
-	if code == "locked" {
+	if code == "locked" || code == "rate_limited" {
 		body.Retryable = true
 	}
 	writeJSON(w, status, errorEnvelope{Error: body})
@@ -489,10 +531,10 @@ func (s *server) handleBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	stmts := make([]store.Statement, 0, len(req.Statements))
-	for _, sr := range req.Statements {
+	for i, sr := range req.Statements {
 		st, err := sr.toStore()
 		if err != nil {
-			writeError(w, r, http.StatusBadRequest, "invalid_params", err.Error(), nil)
+			writeError(w, r, http.StatusBadRequest, "invalid_params", err.Error(), &store.BatchError{Index: i, Err: err})
 			return
 		}
 		stmts = append(stmts, st)

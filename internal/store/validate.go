@@ -28,6 +28,7 @@ const (
 // token is a lexical token outside strings, quoted identifiers and comments.
 type token struct {
 	word  string // upper-cased keyword/identifier, or "" for punctuation
+	ident string // upper-cased quoted identifier ("…", `…`, […]), or ""
 	punct byte   // punctuation byte, or 0 for words
 	depth int    // parenthesis depth at token start
 }
@@ -70,21 +71,31 @@ func tokenize(sql string) []token {
 		case c == '"' || c == '`':
 			quote := c
 			i++
+			start := i
 			for i < len(sql) {
 				if sql[i] == quote {
 					if i+1 < len(sql) && sql[i+1] == quote {
 						i += 2
 						continue
 					}
-					i++
 					break
 				}
 				i++
 			}
+			// Record the quoted name: SQLite accepts quoted pragma names
+			// (PRAGMA "synchronous"(OFF)), so the pragma setter check must
+			// be able to see them. Other checks ignore ident tokens.
+			toks = append(toks, token{ident: strings.ToUpper(sql[start:i]), depth: depth})
+			if i < len(sql) {
+				i++
+			}
 		case c == '[':
+			i++
+			start := i
 			for i < len(sql) && sql[i] != ']' {
 				i++
 			}
+			toks = append(toks, token{ident: strings.ToUpper(sql[start:i]), depth: depth})
 			if i < len(sql) {
 				i++
 			}
@@ -167,38 +178,41 @@ var deniedPragmaSetters = map[string]bool{
 	"QUERY_ONLY": true, "LOCKING_MODE": true, "WRITABLE_SCHEMA": true,
 }
 
-func checkPragmaSetter(toks []token) error {
-	// toks[0] is PRAGMA. The pragma name may be schema-qualified.
-	parts := []string{}
-	for _, t := range toks[1:] {
-		if t.word != "" && len(parts) < 3 {
-			parts = append(parts, t.word)
-			continue
-		}
-		break
+// tokenName returns a token's name whether it was written bare or as a
+// quoted identifier ("name", `name`, [name] are all accepted by SQLite).
+func tokenName(t token) string {
+	if t.word != "" {
+		return t.word
 	}
-	if len(parts) == 0 {
+	return t.ident
+}
+
+func checkPragmaSetter(toks []token) error {
+	// toks[0] is PRAGMA. The pragma name may be schema-qualified
+	// (PRAGMA main.synchronous) and may be a quoted identifier.
+	if len(toks) < 2 {
 		return nil
 	}
-	name := parts[0]
-	// schema.name form: first word followed (in token terms) by the second.
-	rest := toks[1:]
-	for i, t := range rest {
-		if t.punct == '.' && i+1 < len(rest) && rest[i+1].word != "" {
-			name = rest[i+1].word
-			rest = rest[i+2:]
-			goto named
-		}
-		if t.word != "" {
-			rest = rest[i+1:]
-		}
-		break
+	i := 1
+	name := tokenName(toks[i])
+	if name == "" {
+		return nil
 	}
-named:
+	i++
+	if i < len(toks) && toks[i].punct == '.' {
+		if i+1 >= len(toks) {
+			return nil
+		}
+		name = tokenName(toks[i+1])
+		if name == "" {
+			return nil
+		}
+		i += 2
+	}
 	if !deniedPragmaSetters[name] {
 		return nil
 	}
-	for _, t := range rest {
+	for _, t := range toks[i:] {
 		if t.punct == '=' || t.punct == '(' {
 			return validationErrorf("PRAGMA %s may not be changed at runtime", strings.ToLower(name))
 		}

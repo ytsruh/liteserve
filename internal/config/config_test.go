@@ -17,7 +17,8 @@ func clearEnv(t *testing.T) {
 		"LITESERVE_QUERY_TIMEOUT", "LITESERVE_MAX_ROWS", "LITESERVE_RATE_LIMIT_PER_SEC",
 		"LITESERVE_BACKUP_INTERVAL", "LITESERVE_S3_BUCKET", "LITESERVE_S3_PREFIX",
 		"LITESERVE_S3_ENDPOINT", "LITESERVE_S3_REGION", "LITESERVE_S3_ACCESS_KEY_ID",
-		"LITESERVE_S3_SECRET_ACCESS_KEY", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
+		"LITESERVE_S3_SECRET_ACCESS_KEY", "LITESERVE_S3_SESSION_TOKEN",
+		"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
 		"LITESERVE_S3_FORCE_PATH_STYLE",
 	} {
 		t.Setenv(k, "")
@@ -77,6 +78,26 @@ func TestLoadFromEnv(t *testing.T) {
 	}
 }
 
+func TestLoadSessionToken(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("AWS_SESSION_TOKEN", "aws-tok")
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.S3SessionToken != "aws-tok" {
+		t.Fatalf("S3SessionToken = %q, want AWS_SESSION_TOKEN fallback", c.S3SessionToken)
+	}
+	t.Setenv("LITESERVE_S3_SESSION_TOKEN", "ls-tok")
+	c, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.S3SessionToken != "ls-tok" {
+		t.Fatalf("S3SessionToken = %q, want LITESERVE_S3_SESSION_TOKEN to win", c.S3SessionToken)
+	}
+}
+
 func TestResolvedAddrPrecedence(t *testing.T) {
 	clearEnv(t)
 	t.Setenv("PORT", "9999")
@@ -122,14 +143,14 @@ func TestValidateRejectsBadValues(t *testing.T) {
 
 func TestFlagHelpDoesNotLeakSecrets(t *testing.T) {
 	clearEnv(t)
-	c := &Config{Token: "super-secret-token", S3AccessKeyID: "AKIAEXAMPLE", S3SecretAccessKey: "super-secret-s3", S3Region: "us-east-1"}
+	c := &Config{Token: "super-secret-token", S3AccessKeyID: "AKIAEXAMPLE", S3SecretAccessKey: "super-secret-s3", S3SessionToken: "super-secret-session", S3Region: "us-east-1"}
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	var buf bytes.Buffer
 	fs.SetOutput(&buf)
 	c.RegisterFlags(fs)
 	fs.PrintDefaults()
 	out := buf.String()
-	for _, secret := range []string{"super-secret-token", "AKIAEXAMPLE", "super-secret-s3"} {
+	for _, secret := range []string{"super-secret-token", "AKIAEXAMPLE", "super-secret-s3", "super-secret-session"} {
 		if strings.Contains(out, secret) {
 			t.Fatalf("flag help leaks %q:\n%s", secret, out)
 		}

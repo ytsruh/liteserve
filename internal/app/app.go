@@ -109,6 +109,7 @@ func newS3Client(cfg *config.Config) (*backup.Client, error) {
 		Endpoint:        cfg.S3Endpoint,
 		AccessKeyID:     cfg.S3AccessKeyID,
 		SecretAccessKey: cfg.S3SecretAccessKey,
+		SessionToken:    cfg.S3SessionToken,
 		ForcePathStyle:  cfg.S3ForcePathStyle,
 	})
 }
@@ -293,6 +294,17 @@ func runBackup(args []string, stdout, stderr io.Writer) int {
 	if cfg.S3Bucket == "" {
 		fmt.Fprintln(stderr, "s3 is not configured: set LITESERVE_S3_BUCKET and credentials")
 		return 2
+	}
+	// store.Open creates the database if missing; for a one-off backup
+	// that would silently upload an empty snapshot as "latest". Refuse
+	// unless the file already exists (serve creates it).
+	if _, err := os.Stat(cfg.DataPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			fmt.Fprintf(stderr, "backup: database %s does not exist; refusing to create and back up an empty database (start the server first, or check --data-path)\n", cfg.DataPath)
+			return 2
+		}
+		fmt.Fprintf(stderr, "backup: cannot stat database: %v\n", err)
+		return 1
 	}
 	ctx := context.Background()
 	st, err := store.Open(ctx, cfg.DataPath, cfg.Synchronous)

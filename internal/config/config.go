@@ -30,6 +30,7 @@ type Config struct {
 	S3Region          string
 	S3AccessKeyID     string
 	S3SecretAccessKey string
+	S3SessionToken    string
 	S3ForcePathStyle  bool
 }
 
@@ -125,6 +126,7 @@ func Load() (*Config, error) {
 	}
 	c.S3AccessKeyID = envOr("LITESERVE_S3_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID")
 	c.S3SecretAccessKey = envOr("LITESERVE_S3_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY")
+	c.S3SessionToken = envOr("LITESERVE_S3_SESSION_TOKEN", "AWS_SESSION_TOKEN")
 	if v := os.Getenv("LITESERVE_S3_FORCE_PATH_STYLE"); v != "" {
 		b, perr := strconv.ParseBool(v)
 		if perr != nil {
@@ -164,6 +166,9 @@ func (c *Config) RegisterFlags(fs *flag.FlagSet) {
 	secretAccessKey := c.S3SecretAccessKey
 	fs.StringVar(&c.S3SecretAccessKey, "s3-secret-access-key", "", "S3 secret access key (prefer env)")
 	c.S3SecretAccessKey = secretAccessKey
+	sessionToken := c.S3SessionToken
+	fs.StringVar(&c.S3SessionToken, "s3-session-token", "", "S3 session token for temporary credentials (prefer env)")
+	c.S3SessionToken = sessionToken
 	fs.BoolVar(&c.S3ForcePathStyle, "s3-force-path-style", c.S3ForcePathStyle, "use path-style S3 URLs (bucket in path)")
 }
 

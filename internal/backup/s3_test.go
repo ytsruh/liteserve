@@ -64,6 +64,43 @@ func TestNewClientRejectsBadEndpoint(t *testing.T) {
 	}
 }
 
+func TestSessionTokenIsSentAndSigned(t *testing.T) {
+	var mu sync.Mutex
+	var token, auth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		token = r.Header.Get("X-Amz-Security-Token")
+		auth = r.Header.Get("Authorization")
+		mu.Unlock()
+		io.WriteString(w, "data")
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(ClientConfig{
+		Bucket: "bkt", Region: "us-east-1", Endpoint: srv.URL,
+		AccessKeyID: "AKID", SecretAccessKey: "secret", SessionToken: "session-token-123",
+		ForcePathStyle: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj, err := c.GetObject(context.Background(), "k")
+	if err != nil {
+		t.Fatalf("GetObject: %v", err)
+	}
+	io.Copy(io.Discard, obj.Body)
+	obj.Body.Close()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if token != "session-token-123" {
+		t.Fatalf("X-Amz-Security-Token = %q, want session-token-123", token)
+	}
+	if !strings.Contains(auth, "x-amz-security-token") {
+		t.Fatalf("Authorization %q does not include x-amz-security-token in SignedHeaders", auth)
+	}
+}
+
 func TestPutObjectRetriesTransientFailures(t *testing.T) {
 	var mu sync.Mutex
 	attempts := 0

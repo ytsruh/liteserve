@@ -5,6 +5,10 @@ LiteServe: single-node SQLite served over HTTP/JSON from one static Go binary;
 scheduled backups are enabled, then hourly by default). Full reference:
 `DOCS.md`.
 
+Product goals, non-goals, priorities, and roadmap candidates live in
+`GOALS.md` — read it before planning non-trivial changes, and flag conflicts
+with a stated non-goal instead of silently overriding it.
+
 ## Commands
 - All tests: `go test ./...`
 - Single test: `go test ./internal/store/ -run TestBatchAtomicRollback -v`
@@ -42,7 +46,7 @@ scheduled backups are enabled, then hourly by default). Full reference:
   refused in both `config.Validate` and `store.Open`, and runtime setter
   `PRAGMA`s for it (plus `journal_mode`, `foreign_keys`, `query_only`,
   `locking_mode`, `writable_schema`) are rejected by statement validation.
-  Credential flags (`--token`, `--s3-access-key-id`, `--s3-secret-access-key`)
+  Credential flags (`--token`, `--s3-access-key-id`, `--s3-secret-access-key`, `--s3-session-token`)
   register with empty defaults and restore the env value afterwards, so
   `-h` never prints live secrets — don't "simplify" back to seeded defaults.
   Flags are still visible in the process list; prefer env vars for secrets.

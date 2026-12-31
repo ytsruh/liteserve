@@ -25,7 +25,10 @@ type ClientConfig struct {
 	Endpoint        string // e.g. https://s3.example.com or https://minio:9000
 	AccessKeyID     string
 	SecretAccessKey string
-	ForcePathStyle  bool // http://endpoint/bucket/key instead of bucket.endpoint/key
+	// SessionToken, when set, is sent as X-Amz-Security-Token and signed
+	// (temporary credentials from STS/IAM roles, as in the AWS SDKs).
+	SessionToken   string
+	ForcePathStyle bool // http://endpoint/bucket/key instead of bucket.endpoint/key
 }
 
 // ObjectInfo describes one stored object.
@@ -120,6 +123,16 @@ func hmacSHA256(key, data []byte) []byte {
 
 func (c *Client) sign(req *http.Request, payloadHash string) {
 	c.signAt(req, payloadHash, time.Now().UTC())
+}
+
+// signRequest sets the session-token header (if configured) and then
+// signs, so the token is part of the signed headers. Must be called
+// after all other headers are set (signing runs per attempt).
+func (c *Client) signRequest(req *http.Request, payloadHash string) {
+	if c.cfg.SessionToken != "" {
+		req.Header.Set("X-Amz-Security-Token", c.cfg.SessionToken)
+	}
+	c.sign(req, payloadHash)
 }
 
 func (c *Client) signAt(req *http.Request, payloadHash string, now time.Time) {
@@ -335,7 +348,7 @@ func (c *Client) PutObject(ctx context.Context, key string, body io.Reader, size
 		for _, k := range keys {
 			req.Header.Set("X-Amz-Meta-"+k, metadata[k])
 		}
-		c.sign(req, payloadSHA256)
+		c.signRequest(req, payloadSHA256)
 		return req, nil
 	}
 	resp, err := c.doWithRetry(ctx, isSeeker, makeReq)
@@ -358,7 +371,7 @@ func (c *Client) GetObject(ctx context.Context, key string) (*Object, error) {
 		if err != nil {
 			return nil, err
 		}
-		c.sign(req, sha256HexEmpty())
+		c.signRequest(req, sha256HexEmpty())
 		return req, nil
 	})
 	if err != nil {
@@ -404,7 +417,7 @@ func (c *Client) listPage(ctx context.Context, prefix, token string) (objs []Obj
 		if err != nil {
 			return nil, err
 		}
-		c.sign(req, sha256HexEmpty())
+		c.signRequest(req, sha256HexEmpty())
 		return req, nil
 	})
 	if err != nil {

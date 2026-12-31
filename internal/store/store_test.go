@@ -148,6 +148,22 @@ func TestStatementValidation(t *testing.T) {
 			_, err := st.Query(ctx, "PRAGMA journal_mode=DELETE", nil, 10, 0)
 			return err
 		}},
+		{"pragma synchronous quoted setter", func() error {
+			_, err := st.Exec(ctx, `PRAGMA "synchronous"(OFF)`, nil)
+			return err
+		}},
+		{"pragma foreign_keys backtick setter", func() error {
+			_, err := st.Exec(ctx, "PRAGMA `foreign_keys`(0)", nil)
+			return err
+		}},
+		{"pragma journal_mode bracket setter via query", func() error {
+			_, err := st.Query(ctx, "PRAGMA [journal_mode]=DELETE", nil, 10, 0)
+			return err
+		}},
+		{"pragma schema-qualified quoted setter", func() error {
+			_, err := st.Exec(ctx, `PRAGMA main."synchronous"=OFF`, nil)
+			return err
+		}},
 	}
 	for _, tc := range cases {
 		err := tc.run()

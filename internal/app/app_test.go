@@ -2,10 +2,12 @@ package app
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"sync"
 	"syscall"
@@ -17,8 +19,8 @@ func clearS3Env(t *testing.T) {
 	t.Helper()
 	for _, k := range []string{
 		"LITESERVE_TOKEN", "LITESERVE_S3_BUCKET", "LITESERVE_S3_ENDPOINT",
-		"LITESERVE_S3_ACCESS_KEY_ID", "LITESERVE_S3_SECRET_ACCESS_KEY",
-		"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "PORT",
+		"LITESERVE_S3_ACCESS_KEY_ID", "LITESERVE_S3_SECRET_ACCESS_KEY", "LITESERVE_S3_SESSION_TOKEN",
+		"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "PORT",
 	} {
 		t.Setenv(k, "")
 	}
@@ -90,6 +92,24 @@ func TestBackupRestoreRequireS3(t *testing.T) {
 	}
 	if !bytes.Contains(errb.Bytes(), []byte("mutually exclusive")) {
 		t.Fatalf("restore --latest --object stderr = %q, want mutual-exclusion error", errb.String())
+	}
+}
+
+func TestBackupRefusesMissingDatabase(t *testing.T) {
+	clearS3Env(t)
+	t.Setenv("LITESERVE_S3_BUCKET", "bkt")
+	t.Setenv("LITESERVE_S3_ACCESS_KEY_ID", "AKID")
+	t.Setenv("LITESERVE_S3_SECRET_ACCESS_KEY", "shh")
+	path := filepath.Join(t.TempDir(), "missing.db")
+	var out, errb bytes.Buffer
+	if code := Run([]string{"backup", "--data-path", path}, &out, &errb); code != 2 {
+		t.Fatalf("backup on missing database exit = %d, want 2 (stderr %q)", code, errb.String())
+	}
+	if !bytes.Contains(errb.Bytes(), []byte("does not exist")) {
+		t.Fatalf("stderr = %q, want explains refusal", errb.String())
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("backup must not create the database file (stat err = %v)", err)
 	}
 }
 

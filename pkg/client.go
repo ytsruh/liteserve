@@ -16,6 +16,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -28,13 +29,15 @@ type Client struct {
 }
 
 // New returns a Client for baseURL (e.g. "https://db.example.com"). The
-// default HTTP client has a 2-minute timeout (the server's own per-query
-// timeout is usually shorter); override HTTPClient to change it.
+// default HTTP client has no timeout: pass a context with a deadline to
+// calls. (The server enforces its own per-operation timeout, and backups
+// may legitimately run for minutes, so a fixed client timeout would
+// break Backup.) Override HTTPClient to change this.
 func New(baseURL, token string) *Client {
 	return &Client{
 		BaseURL:    strings.TrimRight(baseURL, "/"),
 		Token:      token,
-		HTTPClient: &http.Client{Timeout: 2 * time.Minute},
+		HTTPClient: &http.Client{},
 	}
 }
 
@@ -53,10 +56,33 @@ type Error struct {
 	SQLiteCode     int
 	Retryable      bool
 	StatementIndex *int
+	// RetryAfter is the server's Retry-After hint (e.g. on 429), if any.
+	RetryAfter time.Duration
 }
 
 func (e *Error) Error() string {
 	return fmt.Sprintf("liteserve: %s (HTTP %d)", e.Message, e.StatusCode)
+}
+
+// parseRetryAfter parses a Retry-After header value (delta-seconds or
+// HTTP-date) into a duration; unparseable or past values yield 0.
+func parseRetryAfter(v string) time.Duration {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(v); err == nil {
+		if secs < 0 {
+			return 0
+		}
+		return time.Duration(secs) * time.Second
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		if d := time.Until(t); d > 0 {
+			return d
+		}
+	}
+	return 0
 }
 
 // QueryResult mirrors the server's /v1/query response. Blob values are
@@ -236,6 +262,7 @@ func (c *Client) doMethod(ctx context.Context, method, path string, reqBody any,
 			SQLiteCode:     env.Error.SQLiteCode,
 			Retryable:      env.Error.Retryable,
 			StatementIndex: env.Error.StatementIndex,
+			RetryAfter:     parseRetryAfter(resp.Header.Get("Retry-After")),
 		}
 	}
 	if out == nil {
@@ -284,10 +311,14 @@ func (c *Client) Query(ctx context.Context, sqlText string, params ...any) (*Que
 		if attempt >= 2 || !errors.As(err, &le) || !le.Retryable {
 			return nil, err
 		}
+		wait := delay
+		if le.RetryAfter > wait {
+			wait = le.RetryAfter
+		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-time.After(delay):
+		case <-time.After(wait):
 		}
 		delay *= 2
 	}
