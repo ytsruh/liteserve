@@ -20,6 +20,7 @@ import (
 	"github.com/ytsruh/liteserve/internal/backup"
 	"github.com/ytsruh/liteserve/internal/config"
 	"github.com/ytsruh/liteserve/internal/httpapi"
+	"github.com/ytsruh/liteserve/internal/logging"
 	"github.com/ytsruh/liteserve/internal/store"
 )
 
@@ -95,8 +96,74 @@ func parseCmdFlags(fs *flag.FlagSet, args []string, stderr io.Writer) (code int,
 	return 0, true
 }
 
-func newLogger(w io.Writer) *slog.Logger {
-	return slog.New(slog.NewJSONHandler(w, nil))
+// uploadLogFile uploads one closed daily log file and marks it uploaded.
+// Failures are logged and swallowed: log backup must never affect serving
+// or process exit. Unmarked files are retried by the next startup sweep.
+func uploadLogFile(client *backup.Client, logPath string, log *slog.Logger) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	key, err := backup.UploadLogFile(ctx, client, logPath)
+	if err != nil {
+		log.Warn("log upload failed", "path", logPath, "error", err)
+		return
+	}
+	if err := logging.MarkUploaded(logPath); err != nil {
+		log.Warn("mark log file uploaded", "path", logPath, "error", err)
+		return
+	}
+	log.Info("log upload complete", "object", key)
+}
+
+// pruneLogs deletes local log files past the retention window (see
+// logging.Prune). Deletions of never-uploaded files are warned about:
+// with retention deleting regardless of upload state, that is the only
+// notice that those days exist only in the stdout stream.
+func pruneLogs(logDir string, retentionDays int, log *slog.Logger) {
+	deleted, unuploaded, err := logging.Prune(logDir, time.Now(), retentionDays)
+	if deleted > 0 {
+		log.Info("pruned old log files", "deleted", deleted, "deleted_unuploaded", unuploaded)
+	}
+	if unuploaded > 0 {
+		log.Warn("pruned log files that were never uploaded to s3", "deleted_unuploaded", unuploaded)
+	}
+	if err != nil {
+		log.Warn("prune old log files", "error", err)
+	}
+}
+
+// runLogMaintenance drains rotated (closed) log files: upload first (if
+// an S3 client is configured), then prune past-retention files. Running
+// prune only after the upload attempt avoids deleting a just-rotated
+// file out from under its upload. It runs whether or not S3 is enabled
+// so retention pruning happens daily even with backups disabled.
+func runLogMaintenance(ctx context.Context, rotated <-chan string, client *backup.Client, logDir string, retentionDays int, log *slog.Logger) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case logPath := <-rotated:
+			if client != nil {
+				uploadLogFile(client, logPath, log)
+			}
+			pruneLogs(logDir, retentionDays, log)
+		}
+	}
+}
+
+// sweepPendingLogs uploads closed-day log files left unmarked by a
+// previous process (down at rotation, killed mid-upload, S3 previously
+// disabled), then prunes past-retention files. It runs in its own
+// goroutine so startup is not blocked on potentially large files.
+func sweepPendingLogs(logDir string, client *backup.Client, retentionDays int, log *slog.Logger) {
+	pending, err := logging.PendingLogs(logDir, time.Now())
+	if err != nil {
+		log.Warn("log upload sweep", "error", err)
+	} else {
+		for _, logPath := range pending {
+			uploadLogFile(client, logPath, log)
+		}
+	}
+	pruneLogs(logDir, retentionDays, log)
 }
 
 func newS3Client(cfg *config.Config) (*backup.Client, error) {
@@ -128,7 +195,30 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "config:", err)
 		return 2
 	}
-	log := newLogger(stdout)
+	// Global logger for the server process: JSON to stdout and to a daily
+	// log file beside the database (<data dir>/logs/). File logging is
+	// always on for serve; an unwritable log dir is a fatal config error
+	// (before the database is touched). Closed days are queued for S3
+	// upload; the queue is dropped-if-full because the startup sweep
+	// recovers any missed file on the next run.
+	logDir := logging.DirFor(cfg.DataPath)
+	rotated := make(chan string, 16)
+	rotator, err := logging.NewRotator(logDir, time.Now, func(closedPath string) {
+		select {
+		case rotated <- closedPath:
+		default:
+		}
+	})
+	if err != nil {
+		fmt.Fprintln(stderr, "logging:", err)
+		return 2
+	}
+	// Async fan-out: producers enqueue, per-sink workers write. Close
+	// drains both queues (bounded) and closes the rotator; registered
+	// early so it runs last, after the final-backup log lines.
+	asyncLog := logging.NewAsync(stdout, rotator)
+	defer asyncLog.Close()
+	log := asyncLog.Logger()
 
 	// First signal cancels ctx (graceful drain + shutdown backup). A
 	// second signal exits immediately instead of being ignored while a
@@ -144,7 +234,9 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		<-sigCh
 		cancel()
 		<-sigCh
-		log.Warn("second termination signal received; exiting immediately")
+		// Bypass the async logger queue: by design we may exit before a
+		// queued record drains, and this line must not be lost to that.
+		fmt.Fprintln(stderr, "second termination signal received; exiting immediately")
 		os.Exit(1)
 	}()
 
@@ -177,6 +269,17 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		RateLimitPerSec:  cfg.RateLimitPerSec,
 	}, log)
 
+	// Upload closed daily log files to S3 and prune past-retention files
+	// (rotation queue plus a startup sweep for days missed while down) —
+	// independent of the database backup single-flight slot. The
+	// maintenance goroutine always runs so pruning happens even when S3
+	// (and therefore uploads) is disabled.
+	go runLogMaintenance(ctx, rotated, s3Client, logDir, cfg.LogRetentionDays, log)
+	if mgr != nil {
+		go sweepPendingLogs(logDir, s3Client, cfg.LogRetentionDays, log)
+	} else {
+		go pruneLogs(logDir, cfg.LogRetentionDays, log)
+	}
 	if mgr != nil {
 		// Populate /admin/status from any pre-existing backup, then run
 		// the scheduled loop (which backs up immediately at startup so a
@@ -208,7 +311,7 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		}
 	}()
 
-	log.Info("liteserve serving", "addr", addr, "data_path", cfg.DataPath, "synchronous", cfg.Synchronous, "s3_enabled", mgr != nil)
+	log.Info("liteserve serving", "addr", addr, "data_path", cfg.DataPath, "synchronous", cfg.Synchronous, "s3_enabled", mgr != nil, "log_dir", logDir, "log_retention_days", cfg.LogRetentionDays)
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Error("serve", "error", err)
 		return 1

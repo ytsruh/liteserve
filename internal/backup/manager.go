@@ -146,35 +146,11 @@ func (m *Manager) doBackup(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("snapshot integrity: %w", err)
 	}
 
-	gzFile, err := os.CreateTemp(dir, ".liteserve-backup-*.db.gz")
+	gzPath, rawSHA, gzSHA, err := gzipToTemp(snapPath, dir, ".liteserve-backup-*.db.gz")
 	if err != nil {
 		return "", err
 	}
-	gzPath := gzFile.Name()
 	defer os.Remove(gzPath)
-
-	rawHash := sha256.New()
-	cgzHash := sha256.New()
-	snap, err := os.Open(snapPath)
-	if err != nil {
-		gzFile.Close()
-		return "", err
-	}
-	gw := gzip.NewWriter(io.MultiWriter(gzFile, cgzHash))
-	_, copyErr := io.Copy(gw, io.TeeReader(snap, rawHash))
-	snap.Close()
-	gwErr := gw.Close()
-	if copyErr != nil {
-		gzFile.Close()
-		return "", copyErr
-	}
-	if gwErr != nil {
-		gzFile.Close()
-		return "", gwErr
-	}
-	if err := gzFile.Close(); err != nil {
-		return "", err
-	}
 
 	info, err := os.Stat(gzPath)
 	if err != nil {
@@ -188,8 +164,8 @@ func (m *Manager) doBackup(ctx context.Context) (string, error) {
 		return "", err
 	}
 	defer f.Close()
-	err = m.client.PutObject(ctx, key, f, info.Size(), hex.EncodeToString(cgzHash.Sum(nil)), "application/gzip", map[string]string{
-		"sha256": hex.EncodeToString(rawHash.Sum(nil)),
+	err = m.client.PutObject(ctx, key, f, info.Size(), gzSHA, "application/gzip", map[string]string{
+		"sha256": rawSHA,
 	})
 	if err != nil {
 		return "", fmt.Errorf("upload: %w", err)

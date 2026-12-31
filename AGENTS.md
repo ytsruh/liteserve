@@ -38,7 +38,31 @@ with a stated non-goal instead of silently overriding it.
 - HTTP only, no TLS listener by design; assume a TLS-terminating platform/proxy
   in front. Single bearer token (`LITESERVE_TOKEN`, constant-time compare) covers
   SQL + admin; `/healthz`/`/readyz` are unauthenticated. Never log the token,
-  S3 secret, or SQL params (JSON `slog` to stdout; access-log fields are fixed).
+  S3 secret, or SQL params (JSON `slog` to stdout + the daily log file;
+  access-log fields are fixed). Logging (`internal/logging`): `serve` always
+  mirrors logs to `<dir(data-path)>/logs/liteserve-YYYY-MM-DD.log` (UTC day,
+  lazy rollover on write, 0600). Delivery is **async**: `NewAsync` runs one
+  worker goroutine per sink (file/stdout) behind bounded queues (bulk 4096,
+  priority 512); producers never block on sink I/O except Warn+ waiting
+  ≤100ms for priority space. Info drops first when a queue fills; drops and
+  write errors are counted (`Async.Stats()`) and reported via synthetic
+  worker warnings. Envelope records carry their record-time day so backlogs
+  drain into the right day's file (`Rotator.WriteDay`). `Close()` drops
+  intake with an RWMutex gate (producers after close are no-ops), drains
+  both workers with a 10s bound, then closes the rotator; `runServe` defers
+  it first so it runs last. The second-signal path bypasses the queue
+  (plain stderr line + `os.Exit`). An unwritable log dir at construction is
+  a fatal config error (exit 2, before DB open).
+  `backup`/`restore`/`healthcheck` keep plain `fmt` output and never create
+  log files. Closed days are gzip-uploaded to the separate `logs/` S3 prefix
+  (`backup.UploadLogFile`, never the `backups/` prefix restore scans) at
+  rotation and by an async startup sweep for missed days; success is recorded
+  with a `<file>.uploaded` marker sidecar, failures only warn. Local retention
+  (`--log-retention-days`/`LITESERVE_LOG_RETENTION_DAYS`, default 30, 0 =
+  forever): `logging.Prune` deletes files older than the window incl. today
+  **regardless of upload state** (never-uploaded deletions are warned),
+  run after the startup sweep and after each rotation-upload attempt by the
+  always-running maintenance goroutine (`runLogMaintenance`).
 - Config quirks: `Load` auto-loads `./.env` (cwd only, `envfile.go`) filling
   only unset keys — real env wins, malformed line is a config error, never
   log values. Addr precedence explicit > `$PORT` > `:8080`; undocumented

@@ -17,7 +17,8 @@ func clearEnv(t *testing.T) {
 		"LITESERVE_ADDR", "PORT", "LITESERVE_DATA_PATH", "DATABASE_PATH",
 		"LITESERVE_TOKEN", "LITESERVE_SYNCHRONOUS", "LITESERVE_MAX_BODY_BYTES", "LITESERVE_MAX_RESPONSE_BYTES",
 		"LITESERVE_QUERY_TIMEOUT", "LITESERVE_MAX_ROWS", "LITESERVE_RATE_LIMIT_PER_SEC",
-		"LITESERVE_BACKUP_INTERVAL", "LITESERVE_S3_BUCKET", "LITESERVE_S3_PREFIX",
+		"LITESERVE_BACKUP_INTERVAL", "LITESERVE_LOG_RETENTION_DAYS",
+		"LITESERVE_S3_BUCKET", "LITESERVE_S3_PREFIX",
 		"LITESERVE_S3_ENDPOINT", "LITESERVE_S3_REGION", "LITESERVE_S3_ACCESS_KEY",
 		"LITESERVE_S3_SECRET_ACCESS_KEY",
 		"STORAGE_ACCESS_KEY", "STORAGE_SECRET_ACCESS_KEY",
@@ -41,6 +42,9 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if c.BackupInterval != time.Hour || c.S3Prefix != "backups" || c.S3Region != "us-east-1" {
 		t.Fatalf("backup defaults = interval %v prefix %q region %q", c.BackupInterval, c.S3Prefix, c.S3Region)
+	}
+	if c.LogRetentionDays != 30 {
+		t.Fatalf("log retention default = %d days, want 30", c.LogRetentionDays)
 	}
 	if err := c.Validate(true, true); err == nil {
 		t.Fatal("expected token-required validation error")
@@ -271,6 +275,7 @@ func TestValidateRejectsBadValues(t *testing.T) {
 		{"negative rate limit", func(c *Config) { c.RateLimitPerSec = -1 }},
 		{"NaN rate limit", func(c *Config) { c.RateLimitPerSec = math.NaN() }},
 		{"negative interval", func(c *Config) { c.BackupInterval = -time.Second }},
+		{"negative log retention", func(c *Config) { c.LogRetentionDays = -1 }},
 		{"s3 bucket without keys", func(c *Config) { c.S3Bucket = "b" }},
 	}
 	for _, tc := range cases {
@@ -317,5 +322,30 @@ func TestFlagHelpDoesNotLeakSecrets(t *testing.T) {
 	}
 	if c.Token != "flag-token" {
 		t.Fatalf("token after flag parse = %q, want flag-token", c.Token)
+	}
+}
+
+func TestLogRetentionEnvAndFlag(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("LITESERVE_LOG_RETENTION_DAYS", "7")
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.LogRetentionDays != 7 {
+		t.Fatalf("env retention = %d, want 7", c.LogRetentionDays)
+	}
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	fs.SetOutput(&bytes.Buffer{})
+	c.RegisterFlags(fs)
+	if err := fs.Parse([]string{"--log-retention-days", "0"}); err != nil {
+		t.Fatal(err)
+	}
+	if c.LogRetentionDays != 0 {
+		t.Fatalf("flag retention = %d, want 0 (disabled)", c.LogRetentionDays)
+	}
+	c.Token = "tok"
+	if err := c.Validate(true, false); err != nil {
+		t.Fatalf("retention 0 must validate (pruning disabled): %v", err)
 	}
 }

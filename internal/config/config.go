@@ -24,6 +24,7 @@ type Config struct {
 	MaxRows           int
 	RateLimitPerSec   float64
 	BackupInterval    time.Duration
+	LogRetentionDays  int
 	S3Bucket          string
 	S3Prefix          string
 	S3Endpoint        string
@@ -120,6 +121,11 @@ func Load() (*Config, error) {
 	if c.BackupInterval, err = envDuration("LITESERVE_BACKUP_INTERVAL", time.Hour); err != nil {
 		return nil, err
 	}
+	retention, err := envInt64("LITESERVE_LOG_RETENTION_DAYS", 30)
+	if err != nil {
+		return nil, err
+	}
+	c.LogRetentionDays = int(retention)
 	c.S3Bucket = envOr("LITESERVE_S3_BUCKET")
 	if v := envOr("LITESERVE_S3_PREFIX"); v != "" {
 		c.S3Prefix = v
@@ -159,6 +165,7 @@ func (c *Config) RegisterFlags(fs *flag.FlagSet) {
 	fs.IntVar(&c.MaxRows, "max-rows", c.MaxRows, "maximum rows returned by a single query")
 	fs.Float64Var(&c.RateLimitPerSec, "rate-limit-per-sec", c.RateLimitPerSec, "global request rate limit (0 disables)")
 	fs.DurationVar(&c.BackupInterval, "backup-interval", c.BackupInterval, "S3 backup interval (0 disables scheduled backups)")
+	fs.IntVar(&c.LogRetentionDays, "log-retention-days", c.LogRetentionDays, "local log files to keep, in days incl. today (0 keeps forever; older files are deleted regardless of S3 upload state)")
 	fs.StringVar(&c.S3Bucket, "s3-bucket", c.S3Bucket, "S3 bucket for backups")
 	fs.StringVar(&c.S3Prefix, "s3-prefix", c.S3Prefix, "S3 key prefix for backups")
 	fs.StringVar(&c.S3Endpoint, "s3-endpoint", c.S3Endpoint, "custom S3 endpoint URL (e.g. MinIO)")
@@ -225,6 +232,9 @@ func (c *Config) Validate(requireToken, requireS3 bool) error {
 	}
 	if c.BackupInterval < 0 {
 		return errors.New("backup-interval must not be negative")
+	}
+	if c.LogRetentionDays < 0 {
+		return errors.New("log-retention-days must be >= 0")
 	}
 	if c.S3Region == "" {
 		c.S3Region = "us-east-1"

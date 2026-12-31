@@ -278,3 +278,252 @@ func TestServeStartsWithoutS3Credentials(t *testing.T) {
 		t.Fatalf("startup log should say backups are not available, got:\n%s", out.String())
 	}
 }
+
+// startServeAsync runs serve in a goroutine and polls until healthy,
+// returning the exit-code channel and the output buffers.
+func startServeAsync(t *testing.T, args []string, addr string) (chan int, *bytes.Buffer, *bytes.Buffer) {
+	t.Helper()
+	var out, errb bytes.Buffer
+	done := make(chan int, 1)
+	go func() { done <- Run(args, &out, &errb) }()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		resp, err := http.Get("http://" + addr + "/healthz")
+		if err == nil {
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				return done, &out, &errb
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("server did not become healthy")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func terminateServe(t *testing.T, done chan int) {
+	t.Helper()
+	if err := syscall.Kill(syscall.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("serve exit = %d, want 0", code)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("serve did not exit after SIGTERM")
+	}
+}
+
+// TestServeWritesDailyLogFile: serve must mirror its JSON logs to
+// <data dir>/logs/liteserve-<UTC date>.log beside the database.
+func TestServeWritesDailyLogFile(t *testing.T) {
+	clearS3Env(t)
+	dir := t.TempDir()
+	addr := freeAddr(t)
+	done, out, _ := startServeAsync(t, []string{
+		"serve",
+		"--addr", addr,
+		"--data-path", filepath.Join(dir, "data", "file.db"),
+		"--token", "test-token",
+	}, addr)
+	terminateServe(t, done)
+
+	logPath := filepath.Join(dir, "data", "logs",
+		"liteserve-"+time.Now().UTC().Format("2006-01-02")+".log")
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("daily log file: %v", err)
+	}
+	for _, want := range []string{`"msg":"liteserve serving"`, `"msg":"http"`} {
+		if !bytes.Contains(data, []byte(want)) {
+			t.Fatalf("log file missing %s:\n%s", want, data)
+		}
+	}
+	if !bytes.Contains(out.Bytes(), []byte("liteserve serving")) {
+		t.Fatalf("stdout missing serving line:\n%s", out.String())
+	}
+}
+
+// TestServeFailsWhenLogDirUnwritable: a regular file where the logs dir
+// belongs is a config error (exit 2) before serving starts.
+func TestServeFailsWhenLogDirUnwritable(t *testing.T) {
+	clearS3Env(t)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "logs"), []byte("blocker"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out, errb bytes.Buffer
+	code := Run([]string{
+		"serve",
+		"--addr", freeAddr(t),
+		"--data-path", filepath.Join(dir, "file.db"),
+		"--token", "test-token",
+	}, &out, &errb)
+	if code != 2 {
+		t.Fatalf("serve exit = %d, want 2 (stderr %q)", code, errb.String())
+	}
+	if !bytes.Contains(errb.Bytes(), []byte("logging:")) {
+		t.Fatalf("stderr = %q, want logging: prefix", errb.String())
+	}
+}
+
+// TestServeUploadsPendingLogsOnStartup: a closed-day log file left
+// beside the database from a previous run is uploaded by the startup
+// sweep and marked, without waiting for a rotation.
+func TestServeUploadsPendingLogsOnStartup(t *testing.T) {
+	clearS3Env(t)
+	rec := &putRecorder{}
+	fakeS3 := httptest.NewServer(rec.handler())
+	defer fakeS3.Close()
+
+	dir := t.TempDir()
+	logDir := filepath.Join(dir, "logs")
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	yesterday := time.Now().UTC().AddDate(0, 0, -1).Format("2006-01-02")
+	oldLog := filepath.Join(logDir, "liteserve-"+yesterday+".log")
+	if err := os.WriteFile(oldLog, []byte("{\"msg\":\"old\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	addr := freeAddr(t)
+	done, _, _ := startServeAsync(t, []string{
+		"serve",
+		"--addr", addr,
+		"--data-path", filepath.Join(dir, "file.db"),
+		"--token", "test-token",
+		"--backup-interval", "0",
+		"--s3-bucket", "testbucket",
+		"--s3-endpoint", fakeS3.URL,
+		"--s3-access-key", "AKID",
+		"--s3-secret-access-key", "secret",
+		"--s3-force-path-style",
+	}, addr)
+
+	// The sweep is asynchronous; wait for the upload marker.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(oldLog + ".uploaded"); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("pending log was not uploaded and marked at startup")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	terminateServe(t, done)
+	// One log PUT at startup sweep + one DB backup PUT on shutdown.
+	if n := rec.count(); n != 2 {
+		t.Fatalf("fake S3 PUTs = %d, want 2 (log sweep + shutdown backup)", n)
+	}
+}
+
+func seedLogFile(t *testing.T, dir, day string, uploaded bool) string {
+	t.Helper()
+	p := filepath.Join(dir, "liteserve-"+day+".log")
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte("{\"msg\":\"seed\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if uploaded {
+		if err := os.WriteFile(p+".uploaded", nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return p
+}
+
+func waitForFileGone(t *testing.T, path string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(path); os.IsNotExist(err) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("old log file %s was not pruned", path)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// TestServePrunesOldLogs: with the default 30-day retention, files older
+// than the window are deleted at startup (after the upload sweep), while
+// recent files are kept.
+func TestServePrunesOldLogs(t *testing.T) {
+	clearS3Env(t)
+	rec := &putRecorder{}
+	fakeS3 := httptest.NewServer(rec.handler())
+	defer fakeS3.Close()
+
+	dir := t.TempDir()
+	day := func(daysAgo int) string {
+		return time.Now().UTC().AddDate(0, 0, -daysAgo).Format("2006-01-02")
+	}
+	oldUploaded := seedLogFile(t, filepath.Join(dir, "logs"), day(40), true)
+	oldUnuploaded := seedLogFile(t, filepath.Join(dir, "logs"), day(35), false)
+	recent := seedLogFile(t, filepath.Join(dir, "logs"), day(2), false)
+
+	addr := freeAddr(t)
+	done, out, _ := startServeAsync(t, []string{
+		"serve",
+		"--addr", addr,
+		"--data-path", filepath.Join(dir, "file.db"),
+		"--token", "test-token",
+		"--backup-interval", "0",
+		"--s3-bucket", "testbucket",
+		"--s3-endpoint", fakeS3.URL,
+		"--s3-access-key", "AKID",
+		"--s3-secret-access-key", "secret",
+		"--s3-force-path-style",
+	}, addr)
+	waitForFileGone(t, oldUploaded)
+	waitForFileGone(t, oldUnuploaded)
+	if _, err := os.Stat(recent); err != nil {
+		t.Fatalf("recent log file must be kept: %v", err)
+	}
+	terminateServe(t, done)
+	if !bytes.Contains(out.Bytes(), []byte("pruned old log files")) {
+		t.Fatalf("stdout missing prune log:\n%s", out.String())
+	}
+	// Sweep uploads the two pending files (35d unuploaded + 2d), then the
+	// shutdown DB backup: 3 PUTs total.
+	if n := rec.count(); n != 3 {
+		t.Fatalf("fake S3 PUTs = %d, want 3 (2 log sweep + shutdown backup)", n)
+	}
+}
+
+// TestServePrunesOldLogsWithoutS3: retention pruning also runs when S3
+// is disabled (no uploads happen), deleting never-uploaded old files.
+func TestServePrunesOldLogsWithoutS3(t *testing.T) {
+	clearS3Env(t)
+	dir := t.TempDir()
+	day := func(daysAgo int) string {
+		return time.Now().UTC().AddDate(0, 0, -daysAgo).Format("2006-01-02")
+	}
+	old := seedLogFile(t, filepath.Join(dir, "logs"), day(45), false)
+	recent := seedLogFile(t, filepath.Join(dir, "logs"), day(3), false)
+
+	addr := freeAddr(t)
+	done, out, _ := startServeAsync(t, []string{
+		"serve",
+		"--addr", addr,
+		"--data-path", filepath.Join(dir, "file.db"),
+		"--token", "test-token",
+		"--log-retention-days", "30",
+	}, addr)
+	waitForFileGone(t, old)
+	if _, err := os.Stat(recent); err != nil {
+		t.Fatalf("recent log file must be kept: %v", err)
+	}
+	terminateServe(t, done)
+	if !bytes.Contains(out.Bytes(), []byte("never uploaded")) {
+		t.Fatalf("stdout should warn about pruning never-uploaded logs:\n%s", out.String())
+	}
+}
