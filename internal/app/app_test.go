@@ -1,0 +1,166 @@
+package app
+
+import (
+	"bytes"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func clearS3Env(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{
+		"LITESERVE_TOKEN", "LITESERVE_S3_BUCKET", "LITESERVE_S3_ENDPOINT",
+		"LITESERVE_S3_ACCESS_KEY_ID", "LITESERVE_S3_SECRET_ACCESS_KEY",
+		"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "PORT",
+	} {
+		t.Setenv(k, "")
+	}
+}
+
+func TestHelpAndUnknownCommand(t *testing.T) {
+	clearS3Env(t)
+	var out, errb bytes.Buffer
+	if code := Run([]string{"--help"}, &out, &errb); code != 0 {
+		t.Fatalf("help exit = %d, want 0", code)
+	}
+	out.Reset()
+	errb.Reset()
+	if code := Run([]string{"frobnicate"}, &out, &errb); code != 2 {
+		t.Fatalf("unknown command exit = %d, want 2", code)
+	}
+}
+
+func TestServeRequiresToken(t *testing.T) {
+	clearS3Env(t)
+	var out, errb bytes.Buffer
+	if code := Run([]string{"serve"}, &out, &errb); code != 2 {
+		t.Fatalf("serve without token exit = %d, want 2", code)
+	}
+}
+
+func TestBackupRestoreRequireS3(t *testing.T) {
+	clearS3Env(t)
+	var out, errb bytes.Buffer
+	if code := Run([]string{"backup"}, &out, &errb); code != 2 {
+		t.Fatalf("backup without S3 exit = %d, want 2", code)
+	}
+	out.Reset()
+	errb.Reset()
+	if code := Run([]string{"restore", "--latest"}, &out, &errb); code != 2 {
+		t.Fatalf("restore without S3 exit = %d, want 2", code)
+	}
+}
+
+func TestHealthcheckAgainstServer(t *testing.T) {
+	clearS3Env(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		io.WriteString(w, `{"status":"ok"}`)
+	}))
+	defer srv.Close()
+	var out, errb bytes.Buffer
+	if code := Run([]string{"healthcheck", "--url", srv.URL + "/healthz"}, &out, &errb); code != 0 {
+		t.Fatalf("healthcheck exit = %d (%s), want 0", code, errb.String())
+	}
+}
+
+type putRecorder struct {
+	mu sync.Mutex
+	n  int
+}
+
+func (p *putRecorder) handler() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			io.Copy(io.Discard, r.Body)
+			p.mu.Lock()
+			p.n++
+			p.mu.Unlock()
+		}
+		w.WriteHeader(http.StatusOK)
+	}
+}
+
+func (p *putRecorder) count() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.n
+}
+
+func freeAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+	return addr
+}
+
+// TestBackupOnShutdown starts the real server against a fake S3, sends
+// SIGTERM, and asserts the final snapshot was uploaded. The hourly timer
+// is disabled so only the shutdown path can produce the object.
+func TestBackupOnShutdown(t *testing.T) {
+	clearS3Env(t)
+	rec := &putRecorder{}
+	fakeS3 := httptest.NewServer(rec.handler())
+	defer fakeS3.Close()
+
+	addr := freeAddr(t)
+	args := []string{
+		"serve",
+		"--addr", addr,
+		"--data-path", filepath.Join(t.TempDir(), "shutdown.db"),
+		"--token", "test-token",
+		"--backup-interval", "0",
+		"--s3-bucket", "testbucket",
+		"--s3-endpoint", fakeS3.URL,
+		"--s3-access-key-id", "AKID",
+		"--s3-secret-access-key", "secret",
+		"--s3-force-path-style",
+	}
+	done := make(chan int, 1)
+	go func() {
+		var out, errb bytes.Buffer
+		done <- Run(args, &out, &errb)
+	}()
+
+	// Wait until the server answers health checks (signal handler is
+	// registered by then), then terminate it.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		resp, err := http.Get("http://" + addr + "/healthz")
+		if err == nil {
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("server did not become healthy")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if err := syscall.Kill(syscall.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("serve exit = %d, want 0", code)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("serve did not exit after SIGTERM")
+	}
+	if n := rec.count(); n != 1 {
+		t.Fatalf("fake S3 PUTs = %d, want exactly 1 (backup on shutdown)", n)
+	}
+}
