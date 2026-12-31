@@ -37,7 +37,7 @@ Only one: [`modernc.org/sqlite`](https://modernc.org/sqlite) (pure-Go SQLite) an
 - **Restore is downtime** — restoring requires stopping the server and running `liteserve restore`.
 - **Go client only for now** — a `database/sql` driver and a Node client are planned later; the HTTP contract is language-agnostic.
 
-Full limitation and tradeoff detail: see [Limitations & tradeoffs](docs.md#limitations--tradeoffs).
+Full limitation and tradeoff detail: see [Limitations & tradeoffs](DOCS.md#limitations--tradeoffs).
 
 ## Quick start
 
@@ -87,4 +87,4 @@ export LITESERVE_S3_ACCESS_KEY_ID=... LITESERVE_S3_SECRET_ACCESS_KEY=...
 
 ## Documentation
 
-**[docs.md](docs.md)** has the complete technical reference: architecture, API contract, configuration, transactions model, backup/restore mechanics, deployment (Docker/Railway/systemd), full limitations and tradeoffs, and roadmap.
+**[DOCS.md](DOCS.md)** has the complete technical reference: architecture, API contract, configuration, transactions model, backup/restore mechanics, deployment (Docker/Railway/systemd), full limitations and tradeoffs, and roadmap.

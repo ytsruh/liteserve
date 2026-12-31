@@ -11,8 +11,10 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -25,9 +27,15 @@ type Client struct {
 	HTTPClient *http.Client
 }
 
-// New returns a Client for baseURL (e.g. "https://db.example.com").
+// New returns a Client for baseURL (e.g. "https://db.example.com"). The
+// default HTTP client has a 2-minute timeout (the server's own per-query
+// timeout is usually shorter); override HTTPClient to change it.
 func New(baseURL, token string) *Client {
-	return &Client{BaseURL: strings.TrimRight(baseURL, "/"), Token: token}
+	return &Client{
+		BaseURL:    strings.TrimRight(baseURL, "/"),
+		Token:      token,
+		HTTPClient: &http.Client{Timeout: 2 * time.Minute},
+	}
 }
 
 func (c *Client) httpClient() *http.Client {
@@ -80,14 +88,38 @@ type Named struct {
 	Value any
 }
 
+func normalizeFloat(f float64) (any, error) {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return nil, fmt.Errorf("non-finite float parameter %v is not representable in JSON", f)
+	}
+	return f, nil
+}
+
 func normalizeValue(p any) (any, error) {
 	switch t := p.(type) {
 	case []byte:
 		return map[string]string{"$blob": base64.StdEncoding.EncodeToString(t)}, nil
 	case time.Time:
 		return t.Format(time.RFC3339Nano), nil
-	case nil, bool, string, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
+	case nil, bool, string, int, int8, int16, int32, int64, uint8, uint16, uint32:
 		return p, nil
+	case uint, uint64:
+		var u uint64
+		if v, ok := p.(uint64); ok {
+			u = v
+		} else {
+			u = uint64(p.(uint))
+		}
+		if u > math.MaxInt64 {
+			// JSON numbers decode server-side as int64, else float64 with
+			// silent precision loss; refuse instead.
+			return nil, fmt.Errorf("unsigned integer parameter %d exceeds int64 range", u)
+		}
+		return int64(u), nil
+	case float32:
+		return normalizeFloat(float64(t))
+	case float64:
+		return normalizeFloat(t)
 	default:
 		return nil, fmt.Errorf("unsupported parameter type %T", p)
 	}
@@ -156,6 +188,10 @@ func (s Statement) toJSON() (statementJSON, error) {
 }
 
 func (c *Client) do(ctx context.Context, path string, reqBody any, out any) error {
+	return c.doMethod(ctx, http.MethodPost, path, reqBody, out)
+}
+
+func (c *Client) doMethod(ctx context.Context, method, path string, reqBody any, out any) error {
 	var body io.Reader
 	if reqBody != nil {
 		b, err := json.Marshal(reqBody)
@@ -164,7 +200,7 @@ func (c *Client) do(ctx context.Context, path string, reqBody any, out any) erro
 		}
 		body = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+path, body)
+	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, body)
 	if err != nil {
 		return err
 	}
@@ -211,29 +247,50 @@ func (c *Client) do(ctx context.Context, path string, reqBody any, out any) erro
 	return dec.Decode(out)
 }
 
-// Query runs a single read statement with positional parameters.
+// Query runs a single read statement with positional parameters. Reads are
+// idempotent, so a retryable server error (locked/timeout/rate-limited)
+// is retried up to 3 attempts with exponential backoff.
 func (c *Client) Query(ctx context.Context, sqlText string, params ...any) (*QueryResult, error) {
 	st, err := Statement{SQL: sqlText, Params: params}.toJSON()
 	if err != nil {
 		return nil, err
 	}
-	var raw struct {
-		Columns   []string `json:"columns"`
-		Rows      [][]any  `json:"rows"`
-		Truncated bool     `json:"truncated"`
-	}
-	if err := c.do(ctx, "/v1/query", st, &raw); err != nil {
-		return nil, err
-	}
-	res := &QueryResult{Columns: raw.Columns, Truncated: raw.Truncated}
-	res.Rows = make([][]any, len(raw.Rows))
-	for i, row := range raw.Rows {
-		res.Rows[i] = make([]any, len(row))
-		for j, v := range row {
-			res.Rows[i][j] = decodeValue(v)
+	run := func() (*QueryResult, error) {
+		var raw struct {
+			Columns   []string `json:"columns"`
+			Rows      [][]any  `json:"rows"`
+			Truncated bool     `json:"truncated"`
 		}
+		if err := c.do(ctx, "/v1/query", st, &raw); err != nil {
+			return nil, err
+		}
+		res := &QueryResult{Columns: raw.Columns, Truncated: raw.Truncated}
+		res.Rows = make([][]any, len(raw.Rows))
+		for i, row := range raw.Rows {
+			res.Rows[i] = make([]any, len(row))
+			for j, v := range row {
+				res.Rows[i][j] = decodeValue(v)
+			}
+		}
+		return res, nil
 	}
-	return res, nil
+	delay := 100 * time.Millisecond
+	for attempt := 0; ; attempt++ {
+		res, err := run()
+		if err == nil {
+			return res, nil
+		}
+		var le *Error
+		if attempt >= 2 || !errors.As(err, &le) || !le.Retryable {
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(delay):
+		}
+		delay *= 2
+	}
 }
 
 // Exec runs a single write statement.
@@ -315,6 +372,46 @@ func (c *Client) Ping(ctx context.Context) error {
 		return fmt.Errorf("liteserve: healthcheck returned %d", resp.StatusCode)
 	}
 	return nil
+}
+
+// BackupStatus mirrors the backup section of /admin/status.
+type BackupStatus struct {
+	Enabled          bool       `json:"enabled"`
+	LastBackupAt     *time.Time `json:"last_backup_at,omitempty"`
+	LastBackupObject string     `json:"last_backup_object,omitempty"`
+	LastBackupError  string     `json:"last_backup_error,omitempty"`
+}
+
+// Status mirrors the /admin/status response.
+type Status struct {
+	Database    string       `json:"database"`
+	Synchronous string       `json:"synchronous"`
+	Backup      BackupStatus `json:"backup"`
+}
+
+// Ready checks GET /readyz (database reachable on the read pool).
+func (c *Client) Ready(ctx context.Context) error {
+	return c.doMethod(ctx, http.MethodGet, "/readyz", nil, nil)
+}
+
+// Status fetches GET /admin/status.
+func (c *Client) Status(ctx context.Context) (*Status, error) {
+	var out Status
+	if err := c.doMethod(ctx, http.MethodGet, "/admin/status", nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// Backup triggers POST /admin/backup and returns the object key created.
+func (c *Client) Backup(ctx context.Context) (string, error) {
+	var out struct {
+		Object string `json:"object"`
+	}
+	if err := c.do(ctx, "/admin/backup", nil, &out); err != nil {
+		return "", err
+	}
+	return out.Object, nil
 }
 
 func decodeValue(v any) any {

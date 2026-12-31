@@ -24,11 +24,12 @@ import (
 
 // Config configures the HTTP API.
 type Config struct {
-	Token           string
-	MaxBodyBytes    int64
-	QueryTimeout    time.Duration
-	MaxRows         int
-	RateLimitPerSec float64
+	Token            string
+	MaxBodyBytes     int64
+	MaxResponseBytes int64
+	QueryTimeout     time.Duration
+	MaxRows          int
+	RateLimitPerSec  float64
 }
 
 type server struct {
@@ -43,6 +44,9 @@ type server struct {
 func NewHandler(st *store.Store, mgr *backup.Manager, cfg Config, log *slog.Logger) http.Handler {
 	if log == nil {
 		log = slog.Default()
+	}
+	if cfg.MaxResponseBytes <= 0 {
+		cfg.MaxResponseBytes = 16 << 20
 	}
 	s := &server{st: st, mgr: mgr, cfg: cfg, log: log}
 	if cfg.RateLimitPerSec > 0 {
@@ -65,16 +69,30 @@ type ctxKey int
 
 const requestIDKey ctxKey = iota
 
+func validRequestID(id string) bool {
+	if id == "" || len(id) > 128 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		if id[i] < 33 || id[i] > 126 {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *server) requestID(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id := r.Header.Get("X-Request-ID")
-		if id == "" {
+		if !validRequestID(id) {
 			var b [16]byte
 			if _, err := rand.Read(b[:]); err == nil {
 				id = hex.EncodeToString(b[:])
 			}
 		}
 		w.Header().Set("X-Request-ID", id)
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		ctx := context.WithValue(r.Context(), requestIDKey, id)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
@@ -89,6 +107,10 @@ func (r *statusRecorder) WriteHeader(status int) {
 	r.status = status
 	r.ResponseWriter.WriteHeader(status)
 }
+
+// Unwrap lets http.NewResponseController reach the underlying connection
+// (needed to extend write deadlines for long-running handlers).
+func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
 
 func (s *server) accessLog(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -109,10 +131,19 @@ func (s *server) auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		tok := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
 		if tok == "" || subtle.ConstantTimeCompare([]byte(tok), []byte(s.cfg.Token)) != 1 {
+			w.Header().Set("WWW-Authenticate", "Bearer")
 			writeError(w, r, http.StatusUnauthorized, "unauthorized", "missing or invalid token", nil)
 			return
 		}
 		if s.limiter != nil && !s.limiter.allow() {
+			retryAfter := 1
+			if s.cfg.RateLimitPerSec > 0 {
+				retryAfter = int(1/s.cfg.RateLimitPerSec + 0.999)
+				if retryAfter < 1 {
+					retryAfter = 1
+				}
+			}
+			w.Header().Set("Retry-After", fmt.Sprintf("%d", retryAfter))
 			writeError(w, r, http.StatusTooManyRequests, "rate_limited", "too many requests", nil)
 			return
 		}
@@ -162,24 +193,49 @@ type errorEnvelope struct {
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
+	// Encode before writing headers so an encoding failure can never
+	// produce a 200 with an empty/truncated body.
+	data, err := json.Marshal(v)
+	if err != nil {
+		status = http.StatusInternalServerError
+		data, _ = json.Marshal(errorEnvelope{Error: errorBody{Code: "internal_error", Message: "failed to encode response"}})
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(v)
+	w.Write(append(data, '\n'))
 }
 
 // classify maps an error to an HTTP status, a stable code, and retryability.
 func classify(err error) (status int, code string, retryable bool) {
+	var ve *store.ValidationError
+	if errors.As(err, &ve) {
+		return http.StatusBadRequest, "invalid_sql", false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return http.StatusGatewayTimeout, "timeout", true
+	}
+	if errors.Is(err, context.Canceled) {
+		return http.StatusRequestTimeout, "request_cancelled", false
+	}
 	sc := store.ErrorCode(err)
 	primary := sc & 0xff
 	switch primary {
 	case 5, 6: // SQLITE_BUSY, SQLITE_LOCKED
 		return http.StatusServiceUnavailable, "locked", true
+	case 9: // SQLITE_INTERRUPT
+		return http.StatusServiceUnavailable, "interrupted", true
 	case 19: // SQLITE_CONSTRAINT
 		return http.StatusConflict, "constraint_violation", false
 	case 8: // SQLITE_READONLY
 		return http.StatusForbidden, "read_only", false
 	case 1: // SQLITE_ERROR (syntax, no such table, ...)
 		return http.StatusBadRequest, "sql_error", false
+	case 11, 26: // SQLITE_CORRUPT, SQLITE_NOTADB
+		return http.StatusInternalServerError, "database_corrupt", false
+	case 13: // SQLITE_FULL
+		return http.StatusInsufficientStorage, "disk_full", false
+	case 14: // SQLITE_CANTOPEN
+		return http.StatusServiceUnavailable, "database_unavailable", true
 	case 0:
 		return http.StatusInternalServerError, "internal_error", false
 	default:
@@ -358,8 +414,8 @@ func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
 func (s *server) handleReady(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	if err := s.st.Ready(ctx); err != nil {
-		writeError(w, r, http.StatusServiceUnavailable, "not_ready", err.Error(), nil)
+	if err := s.st.ReadyRead(ctx); err != nil {
+		writeError(w, r, http.StatusServiceUnavailable, "not_ready", "database not ready", nil)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
@@ -383,7 +439,7 @@ func (s *server) handleQuery(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := s.opCtx(r)
 	defer cancel()
-	res, err := s.st.Query(ctx, st.SQL, st.Params, s.cfg.MaxRows)
+	res, err := s.st.Query(ctx, st.SQL, st.Params, s.cfg.MaxRows, s.cfg.MaxResponseBytes)
 	if err != nil {
 		writeErr(w, r, err)
 		return
@@ -428,6 +484,10 @@ func (s *server) handleBatch(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid_batch", "batch must contain at least one statement", nil)
 		return
 	}
+	if len(req.Statements) > store.MaxBatchStatements {
+		writeError(w, r, http.StatusBadRequest, "invalid_batch", fmt.Sprintf("batch must contain at most %d statements", store.MaxBatchStatements), nil)
+		return
+	}
 	stmts := make([]store.Statement, 0, len(req.Statements))
 	for _, sr := range req.Statements {
 		st, err := sr.toStore()
@@ -458,6 +518,10 @@ func (s *server) handleBackup(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
+	// The server-level WriteTimeout is sized for SQL operations; a backup
+	// may legitimately run for minutes, so extend the deadline for this
+	// response (best effort: unsupported on some ResponseWriters).
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(timeout + time.Minute))
 	key, err := s.mgr.Backup(ctx)
 	if err != nil {
 		if errors.Is(err, backup.ErrInProgress) {

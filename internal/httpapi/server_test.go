@@ -14,17 +14,23 @@ import (
 
 func setup(t *testing.T) (*httptest.Server, *liteserve.Client) {
 	t.Helper()
+	return setupWithTimeout(t, 5*time.Second)
+}
+
+func setupWithTimeout(t *testing.T, queryTimeout time.Duration) (*httptest.Server, *liteserve.Client) {
+	t.Helper()
 	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "api.db"), "NORMAL")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
 	cfg := Config{
-		Token:           "test-token",
-		MaxBodyBytes:    1 << 20,
-		QueryTimeout:    5 * time.Second,
-		MaxRows:         100,
-		RateLimitPerSec: 0,
+		Token:            "test-token",
+		MaxBodyBytes:     1 << 20,
+		MaxResponseBytes: 1 << 20,
+		QueryTimeout:     queryTimeout,
+		MaxRows:          100,
+		RateLimitPerSec:  0,
 	}
 	srv := httptest.NewServer(NewHandler(st, nil, cfg, nil))
 	t.Cleanup(srv.Close)
@@ -103,6 +109,19 @@ func TestBatchViaClientAndTx(t *testing.T) {
 	}
 }
 
+func TestBatchTooManyStatements(t *testing.T) {
+	_, client := setup(t)
+	stmts := make([]liteserve.Statement, store.MaxBatchStatements+1)
+	for i := range stmts {
+		stmts[i] = liteserve.Statement{SQL: "SELECT 1"}
+	}
+	_, err := client.Batch(context.Background(), stmts)
+	le, ok := err.(*liteserve.Error)
+	if !ok || le.StatusCode != http.StatusBadRequest || le.Code != "invalid_batch" {
+		t.Fatalf("oversized batch error = %+v, want 400 invalid_batch", err)
+	}
+}
+
 func TestNamedParamsViaClient(t *testing.T) {
 	_, client := setup(t)
 	ctx := context.Background()
@@ -129,6 +148,117 @@ func TestRateLimiter(t *testing.T) {
 	}
 	if rl.allow() {
 		t.Fatal("third request should be rate limited")
+	}
+}
+
+func TestClassify(t *testing.T) {
+	cases := []struct {
+		err       error
+		status    int
+		code      string
+		retryable bool
+	}{
+		{&store.ValidationError{Message: "bad"}, http.StatusBadRequest, "invalid_sql", false},
+		{context.DeadlineExceeded, http.StatusGatewayTimeout, "timeout", true},
+		{context.Canceled, http.StatusRequestTimeout, "request_cancelled", false},
+	}
+	for _, tc := range cases {
+		status, code, retry := classify(tc.err)
+		if status != tc.status || code != tc.code || retry != tc.retryable {
+			t.Fatalf("classify(%v) = %d %q %v, want %d %q %v", tc.err, status, code, retry, tc.status, tc.code, tc.retryable)
+		}
+	}
+}
+
+func TestEmptySQLIs400(t *testing.T) {
+	_, client := setup(t)
+	_, err := client.Query(context.Background(), "")
+	le, ok := err.(*liteserve.Error)
+	if !ok || le.StatusCode != http.StatusBadRequest || le.Code != "invalid_sql" {
+		t.Fatalf("err = %+v, want 400 invalid_sql", err)
+	}
+}
+
+func TestQueryEndpointRejectsWrites(t *testing.T) {
+	_, client := setup(t)
+	ctx := context.Background()
+	if _, err := client.Exec(ctx, "CREATE TABLE w(id INTEGER)"); err != nil {
+		t.Fatal(err)
+	}
+	_, err := client.Query(ctx, "INSERT INTO w VALUES(1)")
+	le, ok := err.(*liteserve.Error)
+	if !ok || le.StatusCode != http.StatusBadRequest || le.Code != "invalid_sql" {
+		t.Fatalf("err = %+v, want 400 invalid_sql", err)
+	}
+	q, err := client.Query(ctx, "SELECT COUNT(*) FROM w")
+	if err != nil || q.Rows[0][0] != int64(0) {
+		t.Fatalf("write leaked through: %+v, %v", q, err)
+	}
+}
+
+func TestQueryTimeoutIs504(t *testing.T) {
+	_, client := setupWithTimeout(t, 100*time.Millisecond)
+	slow := "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n<100000000) SELECT COUNT(*) FROM c"
+	_, err := client.Query(context.Background(), slow)
+	le, ok := err.(*liteserve.Error)
+	if !ok || le.StatusCode != http.StatusGatewayTimeout || le.Code != "timeout" || !le.Retryable {
+		t.Fatalf("err = %+v, want 504 timeout retryable", err)
+	}
+}
+
+func TestInfSurfacesAsString(t *testing.T) {
+	_, client := setup(t)
+	q, err := client.Query(context.Background(), "SELECT 9e999")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(q.Rows) != 1 || q.Rows[0][0] != "Inf" {
+		t.Fatalf("row = %+v, want [[Inf]]", q.Rows)
+	}
+}
+
+func TestClientAdminReadyStatus(t *testing.T) {
+	_, client := setup(t)
+	ctx := context.Background()
+	if err := client.Ready(ctx); err != nil {
+		t.Fatalf("ready: %v", err)
+	}
+	st, err := client.Status(ctx)
+	if err != nil {
+		t.Fatalf("status: %v", err)
+	}
+	if st.Synchronous != "NORMAL" || st.Backup.Enabled {
+		t.Fatalf("status = %+v", st)
+	}
+	if _, err := client.Backup(ctx); err == nil {
+		t.Fatal("expected backup_disabled error with no manager")
+	} else if le, ok := err.(*liteserve.Error); !ok || le.Code != "backup_disabled" {
+		t.Fatalf("backup err = %+v, want backup_disabled", err)
+	}
+}
+
+func TestResponseHardeningAndRequestIDCap(t *testing.T) {
+	srv, _ := setup(t)
+	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/healthz", nil)
+	req.Header.Set("X-Request-ID", string(make([]byte, 0)))
+	longID := ""
+	for len(longID) < 300 {
+		longID += "abcdef0123456789"
+	}
+	req.Header.Set("X-Request-ID", longID)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", got)
+	}
+	if got := resp.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("X-Content-Type-Options = %q, want nosniff", got)
+	}
+	if id := resp.Header.Get("X-Request-ID"); len(id) > 128 || id == longID {
+		t.Fatalf("oversized client request id not replaced: %q", id)
 	}
 }
 

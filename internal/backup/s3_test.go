@@ -1,7 +1,12 @@
 package backup
 
 import (
+	"context"
+	"io"
 	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -38,5 +43,64 @@ func TestSignMatchesAWSTestVector(t *testing.T) {
 	want := "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=3d371860215cc7d881000c7103f84848949bfc6ff0ea1d5fdcaa7fc240d325e4"
 	if got := req.Header.Get("Authorization"); got != want {
 		t.Fatalf("Authorization:\n got %s\nwant %s", got, want)
+	}
+}
+
+func TestNewClientRejectsBadEndpoint(t *testing.T) {
+	for _, endpoint := range []string{"http://", "://nohost", "ftp://example.com", "http://exa mple.com"} {
+		_, err := NewClient(ClientConfig{
+			Bucket: "b", AccessKeyID: "a", SecretAccessKey: "s", Endpoint: endpoint,
+		})
+		if err == nil {
+			t.Fatalf("endpoint %q: expected error", endpoint)
+		}
+	}
+	for _, endpoint := range []string{"", "example.com", "https://example.com", "http://minio:9000/path"} {
+		if _, err := NewClient(ClientConfig{
+			Bucket: "b", AccessKeyID: "a", SecretAccessKey: "s", Endpoint: endpoint,
+		}); err != nil {
+			t.Fatalf("endpoint %q: unexpected error %v", endpoint, err)
+		}
+	}
+}
+
+func TestPutObjectRetriesTransientFailures(t *testing.T) {
+	var mu sync.Mutex
+	attempts := 0
+	var lastBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		attempts++
+		n := attempts
+		lastBody = string(body)
+		mu.Unlock()
+		if n < 3 {
+			w.WriteHeader(http.StatusBadGateway)
+			io.WriteString(w, `<?xml version="1.0"?><Error><Code>BadGateway</Code><Message>try again</Message></Error>`)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(ClientConfig{
+		Bucket: "bkt", Region: "us-east-1", Endpoint: srv.URL,
+		AccessKeyID: "AKID", SecretAccessKey: "secret", ForcePathStyle: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = c.PutObject(context.Background(), "k", strings.NewReader("hello-retry"), 11, sha256HexEmpty(), "application/gzip", nil)
+	if err != nil {
+		t.Fatalf("PutObject: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if attempts != 3 {
+		t.Fatalf("attempts = %d, want 3", attempts)
+	}
+	if lastBody != "hello-retry" {
+		t.Fatalf("final attempt body = %q, want rewound hello-retry", lastBody)
 	}
 }

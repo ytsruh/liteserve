@@ -4,6 +4,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -77,8 +78,25 @@ func loadConfig(fs *flag.FlagSet) (*config.Config, error) {
 	return cfg, nil
 }
 
-func newLogger() *slog.Logger {
-	return slog.New(slog.NewJSONHandler(os.Stdout, nil))
+// parseCmdFlags parses flags and rejects leftover positional arguments
+// (which flag.Parse would otherwise silently ignore). ok=false means the
+// caller should return the given exit code (-h prints help and exits 0).
+func parseCmdFlags(fs *flag.FlagSet, args []string, stderr io.Writer) (code int, ok bool) {
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0, false
+		}
+		return 2, false
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "%s: unexpected argument %q\n", fs.Name(), fs.Arg(0))
+		return 2, false
+	}
+	return 0, true
+}
+
+func newLogger(w io.Writer) *slog.Logger {
+	return slog.New(slog.NewJSONHandler(w, nil))
 }
 
 func newS3Client(cfg *config.Config) (*backup.Client, error) {
@@ -103,17 +121,32 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "config:", err)
 		return 2
 	}
-	if err := fs.Parse(args); err != nil {
-		return 2
+	if code, ok := parseCmdFlags(fs, args, stderr); !ok {
+		return code
 	}
 	if err := cfg.Validate(true); err != nil {
 		fmt.Fprintln(stderr, "config:", err)
 		return 2
 	}
-	log := newLogger()
+	log := newLogger(stdout)
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	// First signal cancels ctx (graceful drain + shutdown backup). A
+	// second signal exits immediately instead of being ignored while a
+	// long final backup runs.
+	ctx, cancel := context.WithCancel(context.Background())
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer func() {
+		signal.Stop(sigCh)
+		cancel()
+	}()
+	go func() {
+		<-sigCh
+		cancel()
+		<-sigCh
+		log.Warn("second termination signal received; exiting immediately")
+		os.Exit(1)
+	}()
 
 	st, err := store.Open(ctx, cfg.DataPath, cfg.Synchronous)
 	if err != nil {
@@ -133,15 +166,22 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	}
 
 	handler := httpapi.NewHandler(st, mgr, httpapi.Config{
-		Token:           cfg.Token,
-		MaxBodyBytes:    cfg.MaxBodyBytes,
-		QueryTimeout:    cfg.QueryTimeout,
-		MaxRows:         cfg.MaxRows,
-		RateLimitPerSec: cfg.RateLimitPerSec,
+		Token:            cfg.Token,
+		MaxBodyBytes:     cfg.MaxBodyBytes,
+		MaxResponseBytes: cfg.MaxResponseBytes,
+		QueryTimeout:     cfg.QueryTimeout,
+		MaxRows:          cfg.MaxRows,
+		RateLimitPerSec:  cfg.RateLimitPerSec,
 	}, log)
 
-	if mgr != nil && cfg.BackupInterval > 0 {
-		go runBackupLoop(ctx, mgr, cfg.BackupInterval, log)
+	if mgr != nil {
+		// Populate /admin/status from any pre-existing backup, then run
+		// the scheduled loop (which backs up immediately at startup so a
+		// crash inside the first interval still leaves a snapshot).
+		go func() { _ = mgr.SeedStatusFromLatest(ctx) }()
+		if cfg.BackupInterval > 0 {
+			go runBackupLoop(ctx, mgr, cfg.BackupInterval, log)
+		}
 	}
 
 	addr := cfg.ResolvedAddr()
@@ -149,13 +189,20 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		Addr:              addr,
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
-		MaxHeaderBytes:    1 << 20,
+		ReadTimeout:       cfg.QueryTimeout + 30*time.Second,
+		// Sized for SQL operations; /admin/backup extends its own
+		// response deadline (see httpapi.handleBackup).
+		WriteTimeout:   cfg.QueryTimeout + time.Minute,
+		IdleTimeout:    2 * time.Minute,
+		MaxHeaderBytes: 1 << 20,
 	}
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		srv.Shutdown(shutdownCtx)
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			log.Warn("http shutdown did not complete cleanly", "error", err)
+		}
 	}()
 
 	log.Info("liteserve serving", "addr", addr, "data_path", cfg.DataPath, "synchronous", cfg.Synchronous, "s3_enabled", mgr != nil)
@@ -163,21 +210,59 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		log.Error("serve", "error", err)
 		return 1
 	}
-	// Best-effort final snapshot on shutdown (fresh context: ctx is cancelled).
+	// Final snapshot on shutdown (fresh context: ctx is cancelled). If a
+	// scheduled backup is still running, wait for it rather than losing
+	// this snapshot to ErrInProgress. A failure here is a real data-loss
+	// risk window, so it is reported via a non-zero exit code.
 	if mgr != nil {
 		bctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		key, err := mgr.Backup(bctx)
+		key, err := backupOnShutdown(bctx, mgr)
 		cancel()
 		if err != nil {
 			log.Error("backup on shutdown", "error", err)
-		} else {
-			log.Info("backup on shutdown complete", "object", key)
+			return 1
 		}
+		log.Info("backup on shutdown complete", "object", key)
 	}
 	return 0
 }
 
+// backupOnShutdown retries while another backup holds the single-flight
+// slot, until ctx expires.
+func backupOnShutdown(ctx context.Context, mgr *backup.Manager) (string, error) {
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		key, err := mgr.Backup(ctx)
+		if !errors.Is(err, backup.ErrInProgress) {
+			return key, err
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
 func runBackupLoop(ctx context.Context, mgr *backup.Manager, interval time.Duration, log *slog.Logger) {
+	attempt := func() {
+		if ctx.Err() != nil {
+			return
+		}
+		key, err := mgr.Backup(ctx)
+		switch {
+		case errors.Is(err, backup.ErrInProgress):
+			log.Info("scheduled backup skipped; another backup is in progress")
+		case err != nil:
+			log.Error("scheduled backup", "error", err)
+		default:
+			log.Info("scheduled backup complete", "object", key)
+		}
+	}
+	// Back up at startup too, so the first snapshot does not wait a full
+	// interval (a crash before then would leave nothing to restore).
+	attempt()
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {
@@ -185,12 +270,7 @@ func runBackupLoop(ctx context.Context, mgr *backup.Manager, interval time.Durat
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			key, err := mgr.Backup(ctx)
-			if err != nil {
-				log.Error("scheduled backup", "error", err)
-			} else {
-				log.Info("scheduled backup complete", "object", key)
-			}
+			attempt()
 		}
 	}
 }
@@ -203,8 +283,8 @@ func runBackup(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "config:", err)
 		return 2
 	}
-	if err := fs.Parse(args); err != nil {
-		return 2
+	if code, ok := parseCmdFlags(fs, args, stderr); !ok {
+		return code
 	}
 	if err := cfg.Validate(false); err != nil {
 		fmt.Fprintln(stderr, "config:", err)
@@ -245,8 +325,13 @@ func runRestore(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	object := fs.String("object", "", "specific S3 object key to restore (default: latest backup)")
+	latest := fs.Bool("latest", false, "restore the latest backup (default when --object is omitted)")
 	force := fs.Bool("force", false, "overwrite an existing database (server must be stopped)")
-	if err := fs.Parse(args); err != nil {
+	if code, ok := parseCmdFlags(fs, args, stderr); !ok {
+		return code
+	}
+	if *latest && *object != "" {
+		fmt.Fprintln(stderr, "restore: --latest and --object are mutually exclusive")
 		return 2
 	}
 	if err := cfg.Validate(false); err != nil {
@@ -282,8 +367,8 @@ func runHealthcheck(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	urlFlag := fs.String("url", "", "health URL (default: http://127.0.0.1:<port>/healthz)")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	if code, ok := parseCmdFlags(fs, args, stderr); !ok {
+		return code
 	}
 	target := *urlFlag
 	if target == "" {

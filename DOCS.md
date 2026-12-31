@@ -57,7 +57,7 @@ All endpoints are JSON. SQL endpoints and admin endpoints require `Authorization
 ```
 
 - `params` may be an **array** (positional `?`) or an **object** (named parameters, e.g. `{"sql": "SELECT :n", "params": {"n": "x"}}`).
-- Rows are arrays in column order (duplicate column names survive). Results are capped at `max-rows` (default 10,000); overflow sets `truncated: true` rather than erroring.
+- Rows are arrays in column order (duplicate column names survive). Results are capped at `max-rows` (default 10,000 rows) and `max-response-bytes` (default 16 MiB of JSON-encoded rows); overflow of either sets `truncated: true` rather than erroring.
 - Blobs are returned as `{"$blob": "<base64>"}`. Integers come back as JSON numbers; `NULL` as `null`.
 
 `POST /v1/execute` — single write statement:
@@ -83,6 +83,8 @@ All endpoints are JSON. SQL endpoints and admin endpoints require `Authorization
 
 All statements commit or none do. On failure the error includes `statement_index` identifying the offending statement. Batches are capped at 1,000 statements.
 
+**Statement rules** (enforced server-side, `400 invalid_sql` on violation): each request element must be exactly one statement (use `/v1/batch` for several); `/v1/query` accepts only read statements (`SELECT`/`VALUES`/`EXPLAIN`, read-only `WITH … SELECT`, bare read `PRAGMA`s) and its pool runs with `PRAGMA query_only(1)`; `/v1/execute` and `/v1/batch` reject transaction-control statements (`BEGIN`/`COMMIT`/`END`/`ROLLBACK`/`SAVEPOINT`/`RELEASE`), `VACUUM`, `ATTACH`/`DETACH`, and setter forms of invariant pragmas (`synchronous`, `journal_mode`, `foreign_keys`, `query_only`, `locking_mode`, `writable_schema`) — the server manages transactions and these connection settings. A `CREATE TRIGGER … BEGIN …; END` body counts as one statement. `last_insert_id` is reported only for statements that actually insert (`INSERT`/`REPLACE`); it is `0` otherwise.
+
 **Parameter values** supported in requests: `null`, booleans, numbers, strings, and blobs as `{"$blob": "base64..."}`. JSON numbers that are integral bind as integers; others as floats.
 
 ### Admin endpoints
@@ -97,7 +99,7 @@ All statements commit or none do. On failure the error includes `statement_index
 | Endpoint | Description |
 |---|---|
 | `GET /healthz` | Liveness: `{"status": "ok"}`. |
-| `GET /readyz` | Readiness: pings both connection pools; `503` if the database is unreachable. |
+| `GET /readyz` | Readiness: pings the read pool only (so a long write batch doesn't fail readiness); `503` if the database is unreachable. |
 
 ### Errors
 
@@ -119,10 +121,14 @@ Failures return a structured envelope:
 | `invalid_json` | 400 | Malformed request body |
 | `invalid_params` | 400 | Bad parameter encoding |
 | `invalid_batch` | 400 | Empty/oversized batch |
+| `invalid_sql` | 400 | Empty statement, multiple statements in one element, or a statement type not allowed on that endpoint |
+| `timeout` | 504 | Operation exceeded `query-timeout` — **`retryable: true`** |
 | `sql_error` | 400 | SQLite error (`SQLITE_ERROR` class: syntax, no such table, …) |
 | `constraint_violation` | 409 | Integrity constraint (`SQLITE_CONSTRAINT` class) |
 | `read_only` | 403 | Attempted write to a read-only database |
 | `locked` | 503 | `SQLITE_BUSY`/`SQLITE_LOCKED` — **`retryable: true`** |
+| `database_corrupt` | 500 | `SQLITE_CORRUPT`/`SQLITE_NOTADB` |
+| `disk_full` | 507 | `SQLITE_FULL` |
 | `rate_limited` | 429 | Rate limiter tripped |
 | `body_too_large` | 413 | Body exceeds `max-body-bytes` |
 | `backup_disabled` | 503 | `POST /admin/backup` with no S3 configured |
@@ -133,7 +139,7 @@ Failures return a structured envelope:
 
 ### Limits & guardrails
 
-Configurable defaults: max body 1 MiB, per-operation timeout 30 s, max rows per query 10,000, batch max 1,000 statements, optional global rate limit (`rate-limit-per-sec`, off by default). Every response carries an `X-Request-ID`; logs are JSON `slog` with request IDs, method, path, status, and duration — SQL parameters and tokens are **never** logged.
+Configurable defaults: max body 1 MiB, max response 16 MiB, per-operation timeout 30 s, max rows per query 10,000, batch max 1,000 statements, optional global rate limit (`rate-limit-per-sec`, off by default). Every response carries an `X-Request-ID`, `Cache-Control: no-store`, and `X-Content-Type-Options: nosniff`; logs are JSON `slog` with request IDs, method, path, status, and duration — SQL parameters and tokens are **never** logged (nor printed in flag help).
 
 ## Transactions model
 
@@ -141,7 +147,7 @@ LiteServe has **no long-lived, server-side transactions and no sessions**:
 
 - A single query/execute is auto-committed.
 - A **batch** request runs inside one server-side transaction (`BEGIN IMMEDIATE` … `COMMIT`, rollback on any failure) — all-or-nothing. This covers most real transactional needs: order + stock + audit row submitted as one atomic unit, and migration scripts.
-- You **cannot** `BEGIN`, make several HTTP requests with application logic in between, then `COMMIT`. That would require stateful sessions with timeouts and cleanup, and is out of scope.
+- You **cannot** `BEGIN`, make several HTTP requests with application logic in between, then `COMMIT`. That would require stateful sessions with timeouts and cleanup, and is out of scope. The server enforces this by rejecting transaction-control statements outright (`400 invalid_sql`), so a stray `BEGIN`/`COMMIT` in a migration script fails loudly instead of silently committing half a batch or leaving the single write connection inside an open transaction.
 
 ### Migrations
 
@@ -158,7 +164,7 @@ The Go client's `Transact` buffers `Exec` calls in memory and flushes them as on
 
 - **Single static bearer token** (`LITESERVE_TOKEN`, required at startup — the server refuses to start without one). Compared in constant time (`crypto/subtle`).
 - The same token covers data and admin endpoints. This is acceptable in v1 because a data token already implies full SQL access (`DROP TABLE` included), so a separate admin token would add little.
-- Internally, auth is modelled around a single "principal" seam so named per-app tokens (with independent revocation and audit identity) can be introduced later as a configuration change, not a redesign.
+- All SQL/admin routes already pass through one auth middleware, so introducing named per-app tokens later means replacing that one comparison with a token→principal lookup, not restructuring the handlers.
 - **The token is the security boundary.** Treat it like a database password: a leaked token is a compromised database. Parameter binding protects query construction; it does not limit a token holder. Read-only tokens (via `PRAGMA query_only` on a segregated pool) are a cheap phase-2 candidate.
 
 ## Configuration
@@ -167,15 +173,16 @@ Settings come from `LITESERVE_*` environment variables and can be overridden wit
 
 | Env var / flag | Default | Description |
 |---|---|---|
-| `LITESERVE_TOKEN` / `--token` | *(required)* | Bearer token for all SQL/admin endpoints |
+| `LITESERVE_TOKEN` / `--token` | *(required)* | Bearer token for all SQL/admin endpoints. Prefer the env var: flag values are visible in the process list (neither is ever printed in `-h` help) |
 | `LITESERVE_ADDR` / `--addr` | `$PORT`, else `:8080` | Listen address. Railway sets `$PORT`; the flag takes precedence |
 | `LITESERVE_DATA_PATH` / `--data-path` | `liteserve.db` | SQLite database file path (parent dirs are created) |
 | `LITESERVE_SYNCHRONOUS` / `--synchronous` | `NORMAL` | `NORMAL`, `FULL`, or `EXTRA` (`OFF` is refused — corruption risk on power loss). `NORMAL` pairs with WAL: fast, with a small theoretical loss window on OS crash/power failure. `FULL` fsyncs every commit |
 | `LITESERVE_MAX_BODY_BYTES` / `--max-body-bytes` | `1048576` (1 MiB) | Maximum request body size |
+| `LITESERVE_MAX_RESPONSE_BYTES` / `--max-response-bytes` | `16777216` (16 MiB) | Maximum JSON-encoded rows returned by one query (overflow → `truncated`) |
 | `LITESERVE_QUERY_TIMEOUT` / `--query-timeout` | `30s` | Maximum duration of one SQL operation |
 | `LITESERVE_MAX_ROWS` / `--max-rows` | `10000` | Maximum rows returned by one query (overflow → `truncated`) |
 | `LITESERVE_RATE_LIMIT_PER_SEC` / `--rate-limit-per-sec` | `0` (off) | Global request rate limit, token bucket |
-| `LITESERVE_BACKUP_INTERVAL` / `--backup-interval` | `1h` | Scheduled S3 backup interval (`0` disables the timer; manual backups still work) |
+| `LITESERVE_BACKUP_INTERVAL` / `--backup-interval` | `1h` | Scheduled S3 backup interval (`0` disables the timer; manual backups still work). When enabled, a backup also runs immediately at startup |
 | `LITESERVE_S3_BUCKET` / `--s3-bucket` | *(unset)* | Bucket storing snapshots. Unset disables backups entirely |
 | `LITESERVE_S3_PREFIX` / `--s3-prefix` | `backups` | Key prefix for snapshots |
 | `LITESERVE_S3_ENDPOINT` / `--s3-endpoint` | AWS default | Custom S3 endpoint URL, e.g. MinIO (`https://minio:9000`) |
@@ -191,14 +198,15 @@ Configurable `synchronous` is a per-connection `PRAGMA` applied when each pooled
 ### How a backup works
 
 1. `VACUUM INTO` a temporary file on the same filesystem as the database. This produces a consistent snapshot of a live WAL database **without copying `.db`/`.db-wal` files out from under SQLite** (the classic corruption trap — never do that).
-2. Gzip the snapshot, computing SHA-256 of both the raw database and the compressed stream.
-3. Upload to S3: key `prefix/YYYY/MM/DD/HHmmss-<unixnano>.db.gz`, with the raw SHA-256 stored as object metadata (`x-amz-meta-sha256`).
+2. `PRAGMA integrity_check` the snapshot before uploading, so corruption is caught at backup time rather than during a restore.
+3. Gzip the snapshot, computing SHA-256 of both the raw database and the compressed stream.
+4. Upload to S3: key `prefix/YYYY/MM/DD/HHmmss-<unixnano>.db.gz`, with the raw SHA-256 stored as object metadata (`x-amz-meta-sha256`). Transient upload failures are retried (3 attempts; seekable bodies are rewound).
 
-Triggers: hourly timer (default), `POST /admin/backup`, `liteserve backup`, and a best-effort final snapshot on graceful shutdown (SIGTERM/SIGINT). Only one backup runs at a time; concurrent attempts coalesce to a `409`/skip rather than piling up. Temp files need free space roughly equal to the DB size during backup. Uploads are single-part `PUT`s (no multipart — see Limitations).
+Triggers: immediately at startup and then hourly (when scheduled backups are enabled), `POST /admin/backup`, `liteserve backup`, and a final snapshot on graceful shutdown (SIGTERM/SIGINT; the shutdown backup waits for any in-flight backup instead of being skipped, and a failed shutdown backup exits non-zero). Only one backup runs at a time; concurrent manual attempts get `409`, scheduled attempts are skipped. Temp files need free space roughly equal to the DB size (snapshot) plus its compressed copy during backup; stale temp files from killed processes are swept at startup once older than 24h. Uploads are single-part `PUT`s (no multipart — see Limitations). `/admin/status` is seeded at startup from the newest existing bucket object, so it is meaningful before this process's first backup.
 
 ### S3 client
 
-Hand-rolled SigV4 signing over stdlib HTTP — PUT/GET/HEAD/LIST as needed, virtual-hosted or path-style addressing, custom endpoints for MinIO/R2/Wasabi-style stores. No AWS SDK dependency. Errors from S3 (HTTP status + parsed `Code`/`Message`) propagate into logs and `/admin/status` (`last_backup_error`); backup failures never take the server down.
+Hand-rolled SigV4 signing over stdlib HTTP — PUT/GET/LIST (with pagination; `Latest` streams one page at a time), virtual-hosted or path-style addressing, custom endpoints for MinIO/R2/Wasabi-style stores. Transient failures (network errors, HTTP 429/5xx) are retried up to 3 attempts with backoff; requests carry a 30s response-header timeout. No AWS SDK dependency. Errors from S3 (HTTP status + parsed `Code`/`Message`) propagate into logs and `/admin/status` (`last_backup_error`); backup failures never take the server down.
 
 ### Retention
 
@@ -216,8 +224,8 @@ liteserve restore --latest --force               # overwrite an existing DB
 
 Safety behaviour (deliberate):
 
-- **Refuses to overwrite** an existing database (or its `-wal`/`-shm`) unless `--force` is passed.
-- Downloads, decompresses to a temp file on the target filesystem, verifies the SHA-256 from object metadata, runs `PRAGMA integrity_check`, then **atomically renames** into place and removes stale `-wal`/`-shm`/`-journal` files (a restored clean snapshot must not inherit the old WAL).
+- **Refuses to overwrite** an existing database (or its `-wal`/`-shm`/`-journal`) unless `--force` is passed.
+- Downloads, decompresses to a temp file on the target filesystem (fsynced before use), verifies the SHA-256 from object metadata when present, runs `PRAGMA integrity_check`, stages any existing `-wal`/`-shm`/`-journal` sidecars aside, then **atomically renames** into place and deletes the staged sidecars (a restored clean snapshot must not inherit the old WAL). If the rename fails, staged sidecars are restored, leaving the previous database untouched.
 - `serve` starting with a missing database creates a fresh empty one — there is **no silent auto-restore on boot**.
 
 Restore is downtime: download + decompress + verify time scales with snapshot size.
@@ -247,7 +255,13 @@ _, err = client.Transact(ctx, func(tx *liteserve.Tx) error {
 })
 
 err = client.Ping(ctx) // GET /healthz
+err = client.Ready(ctx) // GET /readyz
+
+st, err := client.Status(ctx) // GET /admin/status (database, synchronous, backup)
+key, err := client.Backup(ctx) // POST /admin/backup -> object key
 ```
+
+`Query` automatically retries retryable errors (`locked`, `timeout`, …) up to 3 attempts with backoff, since reads are idempotent. Unsigned integers above int64 and non-finite floats are rejected client-side instead of silently losing precision or failing JSON encoding.
 
 Parameters may also be named: `liteserve.Named{Name: "n", Value: "alice"}` (or `sql.NamedArg`) for `:n`/`@n`/`$n` placeholders — all parameters in one statement must use the same style.
 
@@ -313,7 +327,7 @@ Scratch has no shell/curl, so the healthcheck uses the built-in subcommand: `lit
 | `modernc.org/sqlite` | Only credible no-CGo SQLite for Go | Slower compiles, larger binary, runtime throughput below the C build; one large third-party dependency tree |
 | HTTP only, no TLS in v1 | The platform (Railway) terminates TLS; keeps v1 small | Plaintext anywhere a platform/proxy isn't doing TLS |
 | Stateless batch transactions | No session state to store, expire, or leak; fits HTTP and simple clients | No interactive BEGIN…COMMIT across requests; no read-your-writes inside a buffered client transaction |
-| Single token | One app connects; simplest config and client | No per-app revocation, audit identity, or read-only scope yet (internal seam leaves room) |
+| Single token | One app connects; simplest config and client | No per-app revocation or audit identity yet (one shared auth middleware keeps this a localized change later) |
 | Hourly `VACUUM INTO` snapshots | Consistent online snapshots without WAL-file copying tricks; no backup-API dependency | Up to ~1 h data loss (RPO); temp disk ≈ DB size during backup; IO spike on large DBs |
 | Indefinite retention | Zero pruning logic; any historical snapshot restorable | Storage grows forever (8,760 objects/year); lifecycle rules are the operator's job |
 | Restore by command only | No boot-time surprise replacing a good DB with a stale backup | Recovery is a manual operational step with server downtime |
@@ -329,7 +343,7 @@ go vet ./...
 CGO_ENABLED=0 go build -trimpath -o liteserve .
 ```
 
-Tests cover: WAL mode + CRUD, batch atomicity/rollback (including `statement_index`), snapshot + integrity check, HTTP auth, client round-trip incl. blobs, backup→wipe→restore against a fake S3 server (verifying SigV4 headers are sent), and a SigV4 signature checked against an independently computed vector. Spike-verified under modernc: multi-statement exec, named parameters, context timeouts.
+Tests cover: WAL mode + CRUD, batch atomicity/rollback (including `statement_index` and rejection of transaction-control statements), statement validation (read-only query pool, single-statement rule, trigger bodies), `last_insert_id` semantics, response byte caps, HTTP auth and error classification (including timeouts), client round-trip incl. blobs and admin methods, backup→wipe→restore against a fake S3 server (including checksum mismatch and failed-restore sidecar preservation), S3 retry behaviour, and a SigV4 signature checked against an independently computed vector.
 
 Project layout:
 

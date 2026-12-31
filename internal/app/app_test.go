@@ -37,6 +37,34 @@ func TestHelpAndUnknownCommand(t *testing.T) {
 	}
 }
 
+func TestPositionalArgsRejected(t *testing.T) {
+	clearS3Env(t)
+	for _, args := range [][]string{
+		{"serve", "junk"},
+		{"backup", "junk"},
+		{"restore", "junk"},
+		{"healthcheck", "junk"},
+	} {
+		var out, errb bytes.Buffer
+		if code := Run(args, &out, &errb); code != 2 {
+			t.Fatalf("%v: exit = %d, want 2 (stderr %q)", args, code, errb.String())
+		}
+		if !bytes.Contains(errb.Bytes(), []byte("unexpected argument")) {
+			t.Fatalf("%v: stderr = %q, want unexpected-argument error", args, errb.String())
+		}
+	}
+}
+
+func TestSubcommandHelpExitsZero(t *testing.T) {
+	clearS3Env(t)
+	for _, args := range [][]string{{"serve", "-h"}, {"restore", "-h"}, {"backup", "--help"}} {
+		var out, errb bytes.Buffer
+		if code := Run(args, &out, &errb); code != 0 {
+			t.Fatalf("%v: exit = %d, want 0", args, code)
+		}
+	}
+}
+
 func TestServeRequiresToken(t *testing.T) {
 	clearS3Env(t)
 	var out, errb bytes.Buffer
@@ -55,6 +83,13 @@ func TestBackupRestoreRequireS3(t *testing.T) {
 	errb.Reset()
 	if code := Run([]string{"restore", "--latest"}, &out, &errb); code != 2 {
 		t.Fatalf("restore without S3 exit = %d, want 2", code)
+	}
+	errb.Reset()
+	if code := Run([]string{"restore", "--latest", "--object", "backups/x.db.gz"}, &out, &errb); code != 2 {
+		t.Fatalf("restore --latest --object exit = %d, want 2", code)
+	}
+	if !bytes.Contains(errb.Bytes(), []byte("mutually exclusive")) {
+		t.Fatalf("restore --latest --object stderr = %q, want mutual-exclusion error", errb.String())
 	}
 }
 

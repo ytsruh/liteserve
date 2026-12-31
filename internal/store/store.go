@@ -5,8 +5,10 @@ import (
 	"context"
 	"database/sql"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -70,15 +72,21 @@ type Store struct {
 	synchronous string
 }
 
-const maxBatchStatements = 1000
+// MaxBatchStatements is the maximum number of statements in one atomic batch.
+const MaxBatchStatements = 1000
 
-func dsn(path, synchronous string) string {
+func dsn(path, synchronous string, readOnly bool) string {
 	u := url.URL{Scheme: "file", Path: path}
 	q := url.Values{}
 	q.Add("_pragma", "busy_timeout(5000)")
 	q.Add("_pragma", "foreign_keys(1)")
 	q.Add("_pragma", "synchronous("+synchronous+")")
 	q.Add("_pragma", "journal_mode(WAL)")
+	if readOnly {
+		// The read pool must never mutate, whatever SQL is sent to it.
+		// (Statement validation in Query is the second line of defence.)
+		q.Add("_pragma", "query_only(1)")
+	}
 	u.RawQuery = q.Encode()
 	return u.String()
 }
@@ -103,13 +111,13 @@ func Open(ctx context.Context, path, synchronous string) (*Store, error) {
 			return nil, err
 		}
 	}
-	dsn := dsn(abs, synchronous)
-	readDB, err := sql.Open("sqlite", dsn)
+	sweepStaleTemps(filepath.Dir(abs))
+	readDB, err := sql.Open("sqlite", dsn(abs, synchronous, true))
 	if err != nil {
 		return nil, err
 	}
 	readDB.SetMaxOpenConns(8)
-	writeDB, err := sql.Open("sqlite", dsn)
+	writeDB, err := sql.Open("sqlite", dsn(abs, synchronous, false))
 	if err != nil {
 		readDB.Close()
 		return nil, err
@@ -140,12 +148,41 @@ func (s *Store) Path() string { return s.path }
 // Synchronous returns the configured synchronous mode.
 func (s *Store) Synchronous() string { return s.synchronous }
 
+// sweepStaleTemps removes backup/restore temp files left behind by a
+// killed process. Only files older than 24h are touched, so a temp file
+// belonging to a concurrently running backup is never deleted.
+func sweepStaleTemps(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-24 * time.Hour)
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasPrefix(e.Name(), ".liteserve-") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		if info.ModTime().Before(cutoff) {
+			os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
+}
+
 // Ready pings both pools.
 func (s *Store) Ready(ctx context.Context) error {
 	if err := s.readDB.PingContext(ctx); err != nil {
 		return err
 	}
 	return s.writeDB.PingContext(ctx)
+}
+
+// ReadyRead pings only the read pool. Readiness probes use this so a long
+// batch holding the single write connection does not fail readiness.
+func (s *Store) ReadyRead(ctx context.Context) error {
+	return s.readDB.PingContext(ctx)
 }
 
 // Close closes both pools.
@@ -160,7 +197,20 @@ func (s *Store) Close() error {
 
 func normalizeValue(v any, blobColumn bool) any {
 	switch t := v.(type) {
-	case nil, int64, float64, string, bool:
+	case nil, int64, string, bool:
+		return t
+	case float64:
+		// JSON cannot represent Inf/NaN; surface them as strings rather
+		// than failing the whole response encoding.
+		if math.IsInf(t, 1) {
+			return "Inf"
+		}
+		if math.IsInf(t, -1) {
+			return "-Inf"
+		}
+		if math.IsNaN(t) {
+			return "NaN"
+		}
 		return t
 	case []byte:
 		cp := make([]byte, len(t))
@@ -176,10 +226,12 @@ func normalizeValue(v any, blobColumn bool) any {
 	}
 }
 
-// Query runs a read statement and returns at most maxRows rows.
-func (s *Store) Query(ctx context.Context, query string, args []any, maxRows int) (*QueryResult, error) {
-	if strings.TrimSpace(query) == "" {
-		return nil, errors.New("sql must not be empty")
+// Query runs a read statement and returns at most maxRows rows and, when
+// maxBytes > 0, at most maxBytes of JSON-encoded row data. Overflow of
+// either limit sets Truncated instead of erroring.
+func (s *Store) Query(ctx context.Context, query string, args []any, maxRows int, maxBytes int64) (*QueryResult, error) {
+	if err := validateStatement(query, stmtRead); err != nil {
+		return nil, err
 	}
 	rows, err := s.readDB.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -200,6 +252,7 @@ func (s *Store) Query(ctx context.Context, query string, args []any, maxRows int
 		}
 	}
 	result := &QueryResult{Columns: cols, Rows: [][]any{}}
+	var encodedBytes int64
 	for rows.Next() {
 		if len(result.Rows) >= maxRows {
 			result.Truncated = true
@@ -217,6 +270,14 @@ func (s *Store) Query(ctx context.Context, query string, args []any, maxRows int
 		for i, h := range holders {
 			row[i] = normalizeValue(h, strings.Contains(colTypes[i], "BLOB"))
 		}
+		if maxBytes > 0 {
+			enc, _ := json.Marshal(row)
+			if encodedBytes+int64(len(enc))+1 > maxBytes {
+				result.Truncated = true
+				break
+			}
+			encodedBytes += int64(len(enc)) + 1
+		}
 		result.Rows = append(result.Rows, row)
 	}
 	if err := rows.Err(); err != nil {
@@ -230,22 +291,56 @@ func execResult(res sql.Result) ExecResult {
 	if n, err := res.RowsAffected(); err == nil {
 		out.RowsAffected = n
 	}
-	if id, err := res.LastInsertId(); err == nil {
-		out.LastInsertID = id
+	// LastInsertID is filled in separately (see insertIDAfter): the
+	// driver's LastInsertId reports the connection's last rowid for ANY
+	// statement, which is stale and misleading for UPDATE/DELETE/etc.
+	return out
+}
+
+func lastInsertRowID(ctx context.Context, conn *sql.Conn) (int64, error) {
+	var id int64
+	err := conn.QueryRowContext(ctx, "SELECT last_insert_rowid()").Scan(&id)
+	return id, err
+}
+
+// insertIDAfter reports the rowid inserted by a statement, or 0 when the
+// statement did not insert. before is the connection rowid captured just
+// before execution; it is used only as a fallback if the after-query fails.
+func insertIDAfter(ctx context.Context, conn *sql.Conn, verb string, before int64, out ExecResult) ExecResult {
+	if !isInsertVerb(verb) || out.RowsAffected <= 0 {
+		out.LastInsertID = 0
+		return out
+	}
+	if after, err := lastInsertRowID(ctx, conn); err == nil {
+		out.LastInsertID = after
+	} else {
+		out.LastInsertID = before
 	}
 	return out
 }
 
-// Exec runs a single write statement.
+// Exec runs a single write statement on the single write connection (a
+// dedicated conn is taken so last_insert_rowid is meaningful).
 func (s *Store) Exec(ctx context.Context, query string, args []any) (ExecResult, error) {
-	if strings.TrimSpace(query) == "" {
-		return ExecResult{}, errors.New("sql must not be empty")
+	if err := validateStatement(query, stmtWrite); err != nil {
+		return ExecResult{}, err
 	}
-	res, err := s.writeDB.ExecContext(ctx, query, args...)
+	conn, err := s.writeDB.Conn(ctx)
 	if err != nil {
 		return ExecResult{}, err
 	}
-	return execResult(res), nil
+	defer conn.Close()
+
+	verb := statementVerbOf(query)
+	var before int64
+	if isInsertVerb(verb) {
+		before, _ = lastInsertRowID(ctx, conn)
+	}
+	res, err := conn.ExecContext(ctx, query, args...)
+	if err != nil {
+		return ExecResult{}, err
+	}
+	return insertIDAfter(ctx, conn, verb, before, execResult(res)), nil
 }
 
 // Batch runs statements atomically on the single write connection:
@@ -254,8 +349,15 @@ func (s *Store) Batch(ctx context.Context, stmts []Statement) ([]ExecResult, err
 	if len(stmts) == 0 {
 		return nil, errors.New("batch must contain at least one statement")
 	}
-	if len(stmts) > maxBatchStatements {
-		return nil, fmt.Errorf("batch must contain at most %d statements", maxBatchStatements)
+	if len(stmts) > MaxBatchStatements {
+		return nil, fmt.Errorf("batch must contain at most %d statements", MaxBatchStatements)
+	}
+	// Validate every statement before BEGIN so a rejected statement can
+	// never escape the atomicity guarantee (e.g. a stray COMMIT).
+	for i, st := range stmts {
+		if err := validateStatement(st.SQL, stmtWrite); err != nil {
+			return nil, &BatchError{Index: i, Err: err}
+		}
 	}
 	conn, err := s.writeDB.Conn(ctx)
 	if err != nil {
@@ -275,11 +377,16 @@ func (s *Store) Batch(ctx context.Context, stmts []Statement) ([]ExecResult, err
 
 	results := make([]ExecResult, 0, len(stmts))
 	for i, st := range stmts {
+		verb := statementVerbOf(st.SQL)
+		var before int64
+		if isInsertVerb(verb) {
+			before, _ = lastInsertRowID(ctx, conn)
+		}
 		res, err := conn.ExecContext(ctx, st.SQL, st.Params...)
 		if err != nil {
 			return nil, &BatchError{Index: i, Err: err}
 		}
-		results = append(results, execResult(res))
+		results = append(results, insertIDAfter(ctx, conn, verb, before, execResult(res)))
 	}
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
 		return nil, err

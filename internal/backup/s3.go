@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -61,7 +62,15 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	if cfg.Endpoint != "" && !strings.Contains(cfg.Endpoint, "://") {
 		cfg.Endpoint = "https://" + cfg.Endpoint
 	}
-	return &Client{cfg: cfg, http: &http.Client{}}, nil
+	if cfg.Endpoint != "" {
+		u, err := url.Parse(cfg.Endpoint)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return nil, fmt.Errorf("invalid s3 endpoint %q", cfg.Endpoint)
+		}
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.ResponseHeaderTimeout = 30 * time.Second
+	return &Client{cfg: cfg, http: &http.Client{Transport: tr}}, nil
 }
 
 // Enabled is implicit: a constructed client is usable.
@@ -207,7 +216,20 @@ type s3ErrorXML struct {
 	Message string `xml:"Message"`
 }
 
-func (c *Client) do(req *http.Request) (*http.Response, error) {
+type httpStatusError struct {
+	status int
+	code   string
+	msg    string
+}
+
+func (e *httpStatusError) Error() string {
+	if e.code != "" {
+		return fmt.Sprintf("s3: %s: %s (HTTP %d)", e.code, e.msg, e.status)
+	}
+	return fmt.Sprintf("s3: unexpected HTTP %d: %s", e.status, e.msg)
+}
+
+func (c *Client) doOnce(req *http.Request) (*http.Response, error) {
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, err
@@ -219,35 +241,104 @@ func (c *Client) do(req *http.Request) (*http.Response, error) {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	var xe s3ErrorXML
 	if err := xml.Unmarshal(body, &xe); err == nil && xe.Code != "" {
-		return nil, fmt.Errorf("s3: %s: %s (HTTP %d)", xe.Code, xe.Message, resp.StatusCode)
+		return nil, &httpStatusError{status: resp.StatusCode, code: xe.Code, msg: xe.Message}
 	}
-	return nil, fmt.Errorf("s3: unexpected HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	return nil, &httpStatusError{status: resp.StatusCode, msg: strings.TrimSpace(string(body))}
+}
+
+const maxAttempts = 3
+
+func isTransient(err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var he *httpStatusError
+	if errors.As(err, &he) {
+		return he.status == http.StatusTooManyRequests || he.status >= 500
+	}
+	// Anything else reaching here is a transport-level failure.
+	return true
+}
+
+// doWithRetry runs makeReq (which must build and sign a fresh request each
+// time) up to maxAttempts times on transient failures. When retryableBody
+// is false only one attempt is made (the request body cannot be replayed).
+func (c *Client) doWithRetry(ctx context.Context, retryableBody bool, makeReq func() (*http.Request, error)) (*http.Response, error) {
+	attempts := 1
+	if retryableBody {
+		attempts = maxAttempts
+	}
+	delay := 250 * time.Millisecond
+	var lastErr error
+	for attempt := 0; attempt < attempts; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(delay):
+			}
+			delay *= 2
+		}
+		req, err := makeReq()
+		if err != nil {
+			return nil, err
+		}
+		resp, err := c.doOnce(req)
+		if err == nil {
+			return resp, nil
+		}
+		lastErr = err
+		if attempt == attempts-1 || !isTransient(err) {
+			return nil, err
+		}
+	}
+	return nil, lastErr
 }
 
 // PutObject uploads size bytes with the given lowercase-hex payload SHA-256.
+// If body is an io.Seeker it is rewound and the PUT retried on transient
+// failures; otherwise a single attempt is made.
 func (c *Client) PutObject(ctx context.Context, key string, body io.Reader, size int64, payloadSHA256, contentType string, metadata map[string]string) error {
 	u, err := c.objectURL(key, nil)
 	if err != nil {
 		return err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, u.String(), body)
-	if err != nil {
-		return err
-	}
-	req.ContentLength = size
-	if contentType != "" {
-		req.Header.Set("Content-Type", contentType)
 	}
 	keys := make([]string, 0, len(metadata))
 	for k := range metadata {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	for _, k := range keys {
-		req.Header.Set("X-Amz-Meta-"+k, metadata[k])
+
+	seeker, isSeeker := body.(io.Seeker)
+	var start int64
+	if isSeeker {
+		if pos, err := seeker.Seek(0, io.SeekCurrent); err == nil {
+			start = pos
+		} else {
+			isSeeker = false
+		}
 	}
-	c.sign(req, payloadSHA256)
-	resp, err := c.do(req)
+	makeReq := func() (*http.Request, error) {
+		if isSeeker {
+			if _, err := seeker.Seek(start, io.SeekStart); err != nil {
+				return nil, err
+			}
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPut, u.String(), body)
+		if err != nil {
+			return nil, err
+		}
+		req.ContentLength = size
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		for _, k := range keys {
+			req.Header.Set("X-Amz-Meta-"+k, metadata[k])
+		}
+		c.sign(req, payloadSHA256)
+		return req, nil
+	}
+	resp, err := c.doWithRetry(ctx, isSeeker, makeReq)
 	if err != nil {
 		return err
 	}
@@ -262,12 +353,14 @@ func (c *Client) GetObject(ctx context.Context, key string) (*Object, error) {
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-	if err != nil {
-		return nil, err
-	}
-	c.sign(req, sha256HexEmpty())
-	resp, err := c.do(req)
+	resp, err := c.doWithRetry(ctx, true, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+		if err != nil {
+			return nil, err
+		}
+		c.sign(req, sha256HexEmpty())
+		return req, nil
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -291,66 +384,91 @@ type listResponseXML struct {
 	NextContinuationToken string `xml:"NextContinuationToken"`
 }
 
-// ListObjects returns all objects under prefix (following pagination).
-func (c *Client) ListObjects(ctx context.Context, prefix string) ([]ObjectInfo, error) {
-	var out []ObjectInfo
-	token := ""
-	for {
-		q := url.Values{}
-		q.Set("list-type", "2")
-		q.Set("max-keys", "1000")
-		if prefix != "" {
-			q.Set("prefix", prefix)
-		}
-		if token != "" {
-			q.Set("continuation-token", token)
-		}
-		u, err := c.objectURL("", q)
-		if err != nil {
-			return nil, err
-		}
+// listPage fetches one page of a ListObjectsV2 listing.
+func (c *Client) listPage(ctx context.Context, prefix, token string) (objs []ObjectInfo, truncated bool, next string, err error) {
+	q := url.Values{}
+	q.Set("list-type", "2")
+	q.Set("max-keys", "1000")
+	if prefix != "" {
+		q.Set("prefix", prefix)
+	}
+	if token != "" {
+		q.Set("continuation-token", token)
+	}
+	u, err := c.objectURL("", q)
+	if err != nil {
+		return nil, false, "", err
+	}
+	resp, err := c.doWithRetry(ctx, true, func() (*http.Request, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 		if err != nil {
 			return nil, err
 		}
 		c.sign(req, sha256HexEmpty())
-		resp, err := c.do(req)
+		return req, nil
+	})
+	if err != nil {
+		return nil, false, "", err
+	}
+	defer resp.Body.Close()
+	var lr listResponseXML
+	if derr := xml.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(&lr); derr != nil {
+		return nil, false, "", derr
+	}
+	for _, o := range lr.Contents {
+		objs = append(objs, ObjectInfo{Key: o.Key, Size: o.Size, LastModified: o.LastModified})
+	}
+	return objs, lr.IsTruncated, lr.NextContinuationToken, nil
+}
+
+// ListObjects returns all objects under prefix (following pagination).
+func (c *Client) ListObjects(ctx context.Context, prefix string) ([]ObjectInfo, error) {
+	var out []ObjectInfo
+	token := ""
+	for {
+		objs, truncated, next, err := c.listPage(ctx, prefix, token)
 		if err != nil {
 			return nil, err
 		}
-		var lr listResponseXML
-		derr := xml.NewDecoder(resp.Body).Decode(&lr)
-		resp.Body.Close()
-		if derr != nil {
-			return nil, derr
-		}
-		for _, o := range lr.Contents {
-			out = append(out, ObjectInfo{Key: o.Key, Size: o.Size, LastModified: o.LastModified})
-		}
-		if !lr.IsTruncated {
+		out = append(out, objs...)
+		if !truncated {
 			return out, nil
 		}
-		token = lr.NextContinuationToken
-		if token == "" {
-			return out, nil
+		if next == "" {
+			return nil, fmt.Errorf("s3 list truncated without continuation token")
 		}
+		token = next
 	}
 }
 
-// Latest returns the most recently modified object under prefix.
+// Latest returns the most recently modified object under prefix, streaming
+// one listing page at a time so memory stays bounded no matter how many
+// backups the bucket holds.
 func (c *Client) Latest(ctx context.Context, prefix string) (ObjectInfo, error) {
-	objs, err := c.ListObjects(ctx, prefix)
-	if err != nil {
-		return ObjectInfo{}, err
-	}
-	if len(objs) == 0 {
-		return ObjectInfo{}, fmt.Errorf("no objects found under prefix %q", prefix)
-	}
-	best := objs[0]
-	for _, o := range objs[1:] {
-		if o.LastModified.After(best.LastModified) || (o.LastModified.Equal(best.LastModified) && o.Key > best.Key) {
-			best = o
+	var best ObjectInfo
+	found := false
+	token := ""
+	for {
+		objs, truncated, next, err := c.listPage(ctx, prefix, token)
+		if err != nil {
+			return ObjectInfo{}, err
 		}
+		for _, o := range objs {
+			if !found || o.LastModified.After(best.LastModified) || (o.LastModified.Equal(best.LastModified) && o.Key > best.Key) {
+				best = o
+				found = true
+			}
+		}
+		if !truncated {
+			break
+		}
+		if next == "" {
+			return ObjectInfo{}, fmt.Errorf("s3 list truncated without continuation token")
+		}
+		token = next
+	}
+	if !found {
+		return ObjectInfo{}, fmt.Errorf("no objects found under prefix %q", prefix)
 	}
 	return best, nil
 }

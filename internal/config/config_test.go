@@ -1,6 +1,10 @@
 package config
 
 import (
+	"bytes"
+	"flag"
+	"math"
+	"strings"
 	"testing"
 	"time"
 )
@@ -9,7 +13,7 @@ func clearEnv(t *testing.T) {
 	t.Helper()
 	for _, k := range []string{
 		"LITESERVE_ADDR", "PORT", "LITESERVE_DATA_PATH", "DATABASE_PATH",
-		"LITESERVE_TOKEN", "LITESERVE_SYNCHRONOUS", "LITESERVE_MAX_BODY_BYTES",
+		"LITESERVE_TOKEN", "LITESERVE_SYNCHRONOUS", "LITESERVE_MAX_BODY_BYTES", "LITESERVE_MAX_RESPONSE_BYTES",
 		"LITESERVE_QUERY_TIMEOUT", "LITESERVE_MAX_ROWS", "LITESERVE_RATE_LIMIT_PER_SEC",
 		"LITESERVE_BACKUP_INTERVAL", "LITESERVE_S3_BUCKET", "LITESERVE_S3_PREFIX",
 		"LITESERVE_S3_ENDPOINT", "LITESERVE_S3_REGION", "LITESERVE_S3_ACCESS_KEY_ID",
@@ -29,7 +33,7 @@ func TestLoadDefaults(t *testing.T) {
 	if c.Synchronous != "NORMAL" || c.DataPath != "liteserve.db" {
 		t.Fatalf("defaults = %+v", c)
 	}
-	if c.MaxBodyBytes != 1<<20 || c.QueryTimeout != 30*time.Second || c.MaxRows != 10000 {
+	if c.MaxBodyBytes != 1<<20 || c.MaxResponseBytes != 16<<20 || c.QueryTimeout != 30*time.Second || c.MaxRows != 10000 {
 		t.Fatalf("limits = body %d timeout %v rows %d", c.MaxBodyBytes, c.QueryTimeout, c.MaxRows)
 	}
 	if c.BackupInterval != time.Hour || c.S3Prefix != "backups" || c.S3Region != "us-east-1" {
@@ -88,7 +92,7 @@ func TestResolvedAddrPrecedence(t *testing.T) {
 
 func TestValidateRejectsBadValues(t *testing.T) {
 	clearEnv(t)
-	base := &Config{DataPath: "x.db", Token: "t", Synchronous: "NORMAL", MaxBodyBytes: 1, QueryTimeout: time.Second, MaxRows: 1, S3Region: "us-east-1", S3Prefix: "backups"}
+	base := &Config{DataPath: "x.db", Token: "t", Synchronous: "NORMAL", MaxBodyBytes: 1, MaxResponseBytes: 1, QueryTimeout: time.Second, MaxRows: 1, S3Region: "us-east-1", S3Prefix: "backups"}
 	cases := []struct {
 		name   string
 		mutate func(c *Config)
@@ -99,6 +103,9 @@ func TestValidateRejectsBadValues(t *testing.T) {
 		{"zero body", func(c *Config) { c.MaxBodyBytes = 0 }},
 		{"zero timeout", func(c *Config) { c.QueryTimeout = 0 }},
 		{"zero rows", func(c *Config) { c.MaxRows = 0 }},
+		{"zero response bytes", func(c *Config) { c.MaxResponseBytes = 0 }},
+		{"negative rate limit", func(c *Config) { c.RateLimitPerSec = -1 }},
+		{"NaN rate limit", func(c *Config) { c.RateLimitPerSec = math.NaN() }},
 		{"negative interval", func(c *Config) { c.BackupInterval = -time.Second }},
 		{"s3 bucket without keys", func(c *Config) { c.S3Bucket = "b" }},
 	}
@@ -110,5 +117,41 @@ func TestValidateRejectsBadValues(t *testing.T) {
 				t.Fatalf("expected validation error for %s", tc.name)
 			}
 		})
+	}
+}
+
+func TestFlagHelpDoesNotLeakSecrets(t *testing.T) {
+	clearEnv(t)
+	c := &Config{Token: "super-secret-token", S3AccessKeyID: "AKIAEXAMPLE", S3SecretAccessKey: "super-secret-s3", S3Region: "us-east-1"}
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	var buf bytes.Buffer
+	fs.SetOutput(&buf)
+	c.RegisterFlags(fs)
+	fs.PrintDefaults()
+	out := buf.String()
+	for _, secret := range []string{"super-secret-token", "AKIAEXAMPLE", "super-secret-s3"} {
+		if strings.Contains(out, secret) {
+			t.Fatalf("flag help leaks %q:\n%s", secret, out)
+		}
+	}
+	// Env-seeded values survive registration when flags are not passed...
+	if c.Token != "super-secret-token" || c.S3SecretAccessKey != "super-secret-s3" {
+		t.Fatalf("env values lost after RegisterFlags: %+v", c)
+	}
+	if err := fs.Parse(nil); err != nil {
+		t.Fatal(err)
+	}
+	if c.Token != "super-secret-token" {
+		t.Fatalf("token after parse = %q", c.Token)
+	}
+	// ...and explicit flags still win.
+	fs2 := flag.NewFlagSet("serve", flag.ContinueOnError)
+	fs2.SetOutput(&buf)
+	c.RegisterFlags(fs2)
+	if err := fs2.Parse([]string{"--token", "flag-token"}); err != nil {
+		t.Fatal(err)
+	}
+	if c.Token != "flag-token" {
+		t.Fatalf("token after flag parse = %q, want flag-token", c.Token)
 	}
 }

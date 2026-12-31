@@ -65,6 +65,28 @@ func (m *Manager) Status() Status {
 	return m.status
 }
 
+// SeedStatusFromLatest populates last-backup fields from the newest object
+// already in the bucket, so /admin/status is meaningful after a restart
+// before this process has taken a backup. It never overwrites a status
+// recorded by an actual backup in this process.
+func (m *Manager) SeedStatusFromLatest(ctx context.Context) error {
+	if m.client == nil {
+		return errors.New("s3 backups are not configured")
+	}
+	latest, err := m.client.Latest(ctx, m.prefix+"/")
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.status.LastBackupAt == nil && m.status.LastBackupObject == "" {
+		at := latest.LastModified
+		m.status.LastBackupAt = &at
+		m.status.LastBackupObject = latest.Key
+	}
+	return nil
+}
+
 func (m *Manager) setStatus(err error, key string, at time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -82,6 +104,9 @@ func (m *Manager) setStatus(err error, key string, at time.Time) {
 func (m *Manager) Backup(ctx context.Context) (string, error) {
 	if m.client == nil {
 		return "", errors.New("s3 backups are not configured")
+	}
+	if m.st == nil {
+		return "", errors.New("backup requires a database store")
 	}
 	select {
 	case m.sem <- struct{}{}:
@@ -114,6 +139,11 @@ func (m *Manager) doBackup(ctx context.Context) (string, error) {
 	defer os.Remove(snapPath)
 	if err := m.st.Snapshot(ctx, snapPath); err != nil {
 		return "", fmt.Errorf("snapshot: %w", err)
+	}
+	// Verify before uploading so a corrupt snapshot is caught now, not
+	// discovered during a disaster restore.
+	if err := store.IntegrityCheck(snapPath); err != nil {
+		return "", fmt.Errorf("snapshot integrity: %w", err)
 	}
 
 	gzFile, err := os.CreateTemp(dir, ".liteserve-backup-*.db.gz")
@@ -175,7 +205,7 @@ func (m *Manager) Restore(ctx context.Context, objectKey string, force bool) (st
 		return "", errors.New("s3 backups are not configured")
 	}
 	target := m.dataPath
-	for _, p := range []string{target, target + "-wal", target + "-shm"} {
+	for _, p := range []string{target, target + "-wal", target + "-shm", target + "-journal"} {
 		if _, err := os.Stat(p); err == nil && !force {
 			return "", ErrTargetExists
 		}
@@ -213,6 +243,9 @@ func (m *Manager) Restore(ctx context.Context, objectKey string, force bool) (st
 	h := sha256.New()
 	_, copyErr := io.Copy(io.MultiWriter(tmpFile, h), gr)
 	gr.Close()
+	if copyErr == nil {
+		copyErr = tmpFile.Sync()
+	}
 	tmpFile.Close()
 	if copyErr != nil {
 		return "", copyErr
@@ -225,11 +258,36 @@ func (m *Manager) Restore(ctx context.Context, objectKey string, force bool) (st
 	if err := store.IntegrityCheck(tmpPath); err != nil {
 		return "", err
 	}
+	// Stage the old sidecars aside (rather than deleting them) so a
+	// failed rename leaves the previous database + WAL fully intact.
+	// Only after the new database is in place are they removed; if that
+	// removal fails the staged names are not ones SQLite will ever open,
+	// so they are harmless leftovers.
+	type stagedFile struct{ from, to string }
+	var staged []stagedFile
+	rollback := func() {
+		for _, sf := range staged {
+			os.Rename(sf.to, sf.from)
+		}
+	}
 	for _, suf := range []string{"-wal", "-shm", "-journal"} {
-		os.Remove(target + suf)
+		from := target + suf
+		to := from + ".liteserve-old"
+		if _, err := os.Stat(from); err != nil {
+			continue
+		}
+		if err := os.Rename(from, to); err != nil {
+			rollback()
+			return "", fmt.Errorf("stage existing sidecar %s: %w", suf, err)
+		}
+		staged = append(staged, stagedFile{from: from, to: to})
 	}
 	if err := os.Rename(tmpPath, target); err != nil {
+		rollback()
 		return "", err
+	}
+	for _, sf := range staged {
+		os.Remove(sf.to)
 	}
 	syncDir(dir)
 	return key, nil

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -18,6 +19,7 @@ type Config struct {
 	Token             string
 	Synchronous       string
 	MaxBodyBytes      int64
+	MaxResponseBytes  int64
 	QueryTimeout      time.Duration
 	MaxRows           int
 	RateLimitPerSec   float64
@@ -96,6 +98,9 @@ func Load() (*Config, error) {
 	if c.MaxBodyBytes, err = envInt64("LITESERVE_MAX_BODY_BYTES", 1<<20); err != nil {
 		return nil, err
 	}
+	if c.MaxResponseBytes, err = envInt64("LITESERVE_MAX_RESPONSE_BYTES", 16<<20); err != nil {
+		return nil, err
+	}
 	if c.QueryTimeout, err = envDuration("LITESERVE_QUERY_TIMEOUT", 30*time.Second); err != nil {
 		return nil, err
 	}
@@ -131,13 +136,20 @@ func Load() (*Config, error) {
 }
 
 // RegisterFlags registers flags bound to the config, using current values
-// (from the environment) as defaults.
+// (from the environment) as defaults. Credential flags are registered with
+// an empty default so flag help never prints live secrets; the environment
+// value is restored immediately after registration, and an explicit flag
+// still overrides it. Prefer env vars for secrets (flags are visible in
+// the process list).
 func (c *Config) RegisterFlags(fs *flag.FlagSet) {
 	fs.StringVar(&c.Addr, "addr", c.Addr, "listen address (default: $PORT or :8080)")
 	fs.StringVar(&c.DataPath, "data-path", c.DataPath, "path to the SQLite database file")
-	fs.StringVar(&c.Token, "token", c.Token, "bearer token required by clients")
+	token := c.Token
+	fs.StringVar(&c.Token, "token", "", "bearer token required by clients (prefer LITESERVE_TOKEN env)")
+	c.Token = token
 	fs.StringVar(&c.Synchronous, "synchronous", c.Synchronous, "SQLite synchronous mode: NORMAL, FULL or EXTRA")
 	fs.Int64Var(&c.MaxBodyBytes, "max-body-bytes", c.MaxBodyBytes, "maximum request body size in bytes")
+	fs.Int64Var(&c.MaxResponseBytes, "max-response-bytes", c.MaxResponseBytes, "maximum JSON-encoded rows returned by a single query in bytes")
 	fs.DurationVar(&c.QueryTimeout, "query-timeout", c.QueryTimeout, "maximum duration of a single SQL operation")
 	fs.IntVar(&c.MaxRows, "max-rows", c.MaxRows, "maximum rows returned by a single query")
 	fs.Float64Var(&c.RateLimitPerSec, "rate-limit-per-sec", c.RateLimitPerSec, "global request rate limit (0 disables)")
@@ -146,8 +158,12 @@ func (c *Config) RegisterFlags(fs *flag.FlagSet) {
 	fs.StringVar(&c.S3Prefix, "s3-prefix", c.S3Prefix, "S3 key prefix for backups")
 	fs.StringVar(&c.S3Endpoint, "s3-endpoint", c.S3Endpoint, "custom S3 endpoint URL (e.g. MinIO)")
 	fs.StringVar(&c.S3Region, "s3-region", c.S3Region, "S3 region for SigV4 signing")
-	fs.StringVar(&c.S3AccessKeyID, "s3-access-key-id", c.S3AccessKeyID, "S3 access key ID")
-	fs.StringVar(&c.S3SecretAccessKey, "s3-secret-access-key", c.S3SecretAccessKey, "S3 secret access key")
+	accessKeyID := c.S3AccessKeyID
+	fs.StringVar(&c.S3AccessKeyID, "s3-access-key-id", "", "S3 access key ID (prefer env)")
+	c.S3AccessKeyID = accessKeyID
+	secretAccessKey := c.S3SecretAccessKey
+	fs.StringVar(&c.S3SecretAccessKey, "s3-secret-access-key", "", "S3 secret access key (prefer env)")
+	c.S3SecretAccessKey = secretAccessKey
 	fs.BoolVar(&c.S3ForcePathStyle, "s3-force-path-style", c.S3ForcePathStyle, "use path-style S3 URLs (bucket in path)")
 }
 
@@ -186,6 +202,12 @@ func (c *Config) Validate(requireToken bool) error {
 	}
 	if c.MaxBodyBytes <= 0 {
 		return errors.New("max-body-bytes must be greater than zero")
+	}
+	if c.MaxResponseBytes <= 0 {
+		return errors.New("max-response-bytes must be greater than zero")
+	}
+	if c.RateLimitPerSec < 0 || math.IsNaN(c.RateLimitPerSec) || math.IsInf(c.RateLimitPerSec, 0) {
+		return errors.New("rate-limit-per-sec must be a finite number >= 0")
 	}
 	if c.QueryTimeout <= 0 {
 		return errors.New("query-timeout must be greater than zero")

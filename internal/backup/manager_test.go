@@ -162,8 +162,96 @@ func TestBackupAndRestoreRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st2.Close()
-	q, err := st2.Query(ctx, "SELECT v FROM keep", nil, 10)
+	q, err := st2.Query(ctx, "SELECT v FROM keep", nil, 10, 0)
 	if err != nil || len(q.Rows) != 1 || q.Rows[0][0] != "precious" {
 		t.Fatalf("restored rows = %+v, %v", q, err)
+	}
+}
+
+func setupFakeBackup(t *testing.T) (*fakeS3, *Client, string) {
+	t.Helper()
+	fake := &fakeS3{objects: map[string]fakeObject{}}
+	s3srv := httptest.NewServer(fake)
+	t.Cleanup(s3srv.Close)
+	client, err := NewClient(ClientConfig{
+		Bucket: "testbucket", Region: "eu-west-1", Endpoint: s3srv.URL,
+		AccessKeyID: "AKIDEXAMPLE", SecretAccessKey: "secretsecret", ForcePathStyle: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "src.db")
+	st, err := store.Open(ctx, dbPath, "NORMAL")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.Exec(ctx, "CREATE TABLE keep(v TEXT)", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Exec(ctx, "INSERT INTO keep VALUES('precious')", nil); err != nil {
+		t.Fatal(err)
+	}
+	key, err := NewManager(st, client, "backups", dbPath).Backup(ctx)
+	if err != nil {
+		t.Fatalf("backup: %v", err)
+	}
+	return fake, client, key
+}
+
+func TestSeedStatusFromLatest(t *testing.T) {
+	_, client, key := setupFakeBackup(t)
+	mgr := NewManager(nil, client, "backups", filepath.Join(t.TempDir(), "x.db"))
+	if err := mgr.SeedStatusFromLatest(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	st := mgr.Status()
+	if st.LastBackupObject != key || st.LastBackupAt == nil {
+		t.Fatalf("seeded status = %+v, want object %q with timestamp", st, key)
+	}
+}
+
+func TestRestoreChecksumMismatch(t *testing.T) {
+	fake, client, key := setupFakeBackup(t)
+	fake.mu.Lock()
+	obj := fake.objects[key]
+	obj.meta = map[string]string{"sha256": strings.Repeat("0", 64)}
+	fake.objects[key] = obj
+	fake.mu.Unlock()
+
+	mgr := NewManager(nil, client, "backups", filepath.Join(t.TempDir(), "dst.db"))
+	_, err := mgr.Restore(context.Background(), key, false)
+	if err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+		t.Fatalf("err = %v, want checksum mismatch", err)
+	}
+}
+
+func TestFailedRestorePreservesOldSidecars(t *testing.T) {
+	_, client, _ := setupFakeBackup(t)
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target.db")
+	// Target is a directory, so the final rename must fail; a pre-existing
+	// -wal beside it must survive the attempt untouched.
+	if err := os.Mkdir(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	walPath := target + "-wal"
+	if err := os.WriteFile(walPath, []byte("wal-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(nil, client, "backups", target)
+	if _, err := mgr.Restore(context.Background(), "", true); err == nil {
+		t.Fatal("expected rename onto directory to fail")
+	}
+	got, err := os.ReadFile(walPath)
+	if err != nil {
+		t.Fatalf("old -wal lost after failed restore: %v", err)
+	}
+	if string(got) != "wal-bytes" {
+		t.Fatalf("-wal content = %q, want wal-bytes", got)
+	}
+	if _, err := os.Stat(walPath + ".liteserve-old"); !os.IsNotExist(err) {
+		t.Fatalf("staged sidecar leaked, stat err = %v", err)
 	}
 }
